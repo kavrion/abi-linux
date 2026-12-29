@@ -207,8 +207,11 @@ fn default_inventory_has_loopback_link_and_addresses() {
     assert_eq!(link.name, "lo");
     assert_eq!(link.kind, "lo");
     assert_eq!(link.ifindex, DEFAULT_LOOPBACK_IFINDEX);
-    assert_eq!(link.link_type, ARPHRD_LOOPBACK);
-    assert_eq!(link.flags, LOOPBACK_FLAGS);
+    assert_eq!(link.link_type, DeviceType::Loopback);
+    assert_eq!(
+        link.flags,
+        LinkFlags::UP | LinkFlags::LOOPBACK | LinkFlags::RUNNING
+    );
     assert_eq!(link.mtu, 65536);
     assert_eq!(link.txqlen, 1000);
     assert_eq!(link.address, MacAddr::ZERO);
@@ -222,13 +225,13 @@ fn default_inventory_has_loopback_link_and_addresses() {
     assert_eq!(ipv4.ifindex, 1);
     assert_eq!(ipv4.address, RouteIp::V4(Ipv4Addr::new(127, 0, 0, 1)));
     assert_eq!(ipv4.prefix_len, 8);
-    assert_eq!(ipv4.scope, RT_SCOPE_HOST);
+    assert_eq!(ipv4.scope, RouteScope::Host);
     assert_eq!(ipv4.label, "lo");
     assert_eq!(ipv4.broadcast, Some(Ipv4Addr::new(127, 255, 255, 255)));
     let ipv6 = &snapshot.addrs[1];
-    assert_eq!(ipv6.address.family(), AF_INET6);
+    assert_eq!(ipv6.address.family(), IpFamily::V6);
     assert_eq!(ipv6.prefix_len, 128);
-    assert_eq!(ipv6.scope, RT_SCOPE_HOST);
+    assert_eq!(ipv6.scope, RouteScope::Host);
     assert_eq!(ipv6.address.octets(), (RouteIp::LOOPBACK_V6.octets().0, 16));
 }
 

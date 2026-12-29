@@ -11,7 +11,7 @@
 
 use abi_linux::Errno;
 use abi_linux::ErrnoExt;
-use abi_linux::caps::CAP_SETGID;
+use abi_linux::caps::{CAP_SETGID, CAP_SETUID};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::kernel_services::process::{
@@ -19,6 +19,261 @@ use crate::kernel_services::process::{
 };
 
 use super::user::{user_slice, user_slice_mut, write_user};
+
+/// Linux identity-transition policy for the neutral [`Credentials`] value.
+///
+/// Implementations only use the public credential fields and capability
+/// helpers; the neutral service does not encode any ABI transition rules.
+pub(crate) trait CredentialTransitions {
+    fn apply_setuid(&mut self, uid: u32) -> KernelResult<()>;
+    fn apply_setgid(&mut self, gid: u32) -> KernelResult<()>;
+    fn apply_setreuid(&mut self, ruid: Option<u32>, euid: Option<u32>) -> KernelResult<()>;
+    fn apply_setregid(&mut self, rgid: Option<u32>, egid: Option<u32>) -> KernelResult<()>;
+    fn apply_setresuid(
+        &mut self,
+        ruid: Option<u32>,
+        euid: Option<u32>,
+        suid: Option<u32>,
+    ) -> KernelResult<()>;
+    fn apply_setresgid(
+        &mut self,
+        rgid: Option<u32>,
+        egid: Option<u32>,
+        sgid: Option<u32>,
+    ) -> KernelResult<()>;
+    fn apply_setfsuid(&mut self, uid: u32) -> u32;
+    fn apply_setfsgid(&mut self, gid: u32) -> u32;
+}
+
+/// Recompute capability sets after a UID/GID transition.
+fn fixup_caps_after_uid_change(creds: &mut Credentials, old: &Credentials) {
+    if creds.policy.freezes_id_fixup() {
+        return;
+    }
+    let keep = creds.policy.retains_caps_on_id_change();
+    let left_root = (old.uid == 0 && creds.uid != 0) || (old.euid == 0 && creds.euid != 0);
+    if left_root && !keep {
+        creds.caps.permitted = 0;
+        creds.caps.effective = 0;
+    }
+    if old.euid == 0 && creds.euid != 0 {
+        creds.caps.effective = 0;
+    } else if old.euid != 0 && creds.euid == 0 {
+        creds.caps.effective = creds.caps.permitted;
+    }
+    if (old.euid == 0 && creds.euid != 0) || (old.fsuid == 0 && creds.fsuid != 0) {
+        creds.caps.ambient = 0;
+    }
+}
+
+/// Drop ambient when `fsuid` leaves zero.
+fn fixup_caps_after_fsuid_change(creds: &mut Credentials, old_fsuid: u32) {
+    if creds.policy.freezes_id_fixup() {
+        return;
+    }
+    if old_fsuid == 0 && creds.fsuid != 0 {
+        creds.caps.ambient = 0;
+    }
+}
+
+impl CredentialTransitions for Credentials {
+    fn apply_setuid(&mut self, uid: u32) -> KernelResult<()> {
+        if uid == u32::MAX {
+            return Err(KernelError::InvalidArgument);
+        }
+        let old = *self;
+        if old.has_cap_effective(CAP_SETUID) {
+            self.uid = uid;
+            self.euid = uid;
+            self.suid = uid;
+        } else if uid == old.uid || uid == old.euid || uid == old.suid {
+            self.euid = uid;
+        } else {
+            return Err(KernelError::NotPermitted);
+        }
+        self.fsuid = self.euid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setgid(&mut self, gid: u32) -> KernelResult<()> {
+        if gid == u32::MAX {
+            return Err(KernelError::InvalidArgument);
+        }
+        let old = *self;
+        if old.has_cap_effective(CAP_SETGID) {
+            self.gid = gid;
+            self.egid = gid;
+            self.sgid = gid;
+        } else if gid == old.gid || gid == old.egid || gid == old.sgid {
+            self.egid = gid;
+        } else {
+            return Err(KernelError::NotPermitted);
+        }
+        self.fsgid = self.egid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setreuid(&mut self, ruid: Option<u32>, euid: Option<u32>) -> KernelResult<()> {
+        let old = *self;
+        let privileged = old.has_cap_effective(CAP_SETUID);
+        if let Some(id) = ruid
+            && !privileged
+            && id != old.uid
+            && id != old.euid
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = euid
+            && !privileged
+            && id != old.uid
+            && id != old.euid
+            && id != old.suid
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = ruid {
+            self.uid = id;
+        }
+        if let Some(id) = euid {
+            self.euid = id;
+        }
+        if ruid.is_some() || euid.is_some_and(|id| id != old.uid) {
+            self.suid = self.euid;
+        }
+        self.fsuid = self.euid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setregid(&mut self, rgid: Option<u32>, egid: Option<u32>) -> KernelResult<()> {
+        let old = *self;
+        let privileged = old.has_cap_effective(CAP_SETGID);
+        if let Some(id) = rgid
+            && !privileged
+            && id != old.gid
+            && id != old.egid
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = egid
+            && !privileged
+            && id != old.gid
+            && id != old.egid
+            && id != old.sgid
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = rgid {
+            self.gid = id;
+        }
+        if let Some(id) = egid {
+            self.egid = id;
+        }
+        if rgid.is_some() || egid.is_some_and(|id| id != old.gid) {
+            self.sgid = self.egid;
+        }
+        self.fsgid = self.egid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setresuid(
+        &mut self,
+        ruid: Option<u32>,
+        euid: Option<u32>,
+        suid: Option<u32>,
+    ) -> KernelResult<()> {
+        let old = *self;
+        if ruid.is_none() && euid.is_none() && suid.is_none() {
+            return Ok(());
+        }
+        let privileged = old.has_cap_effective(CAP_SETUID);
+        let outside = |id: Option<u32>| {
+            id.is_some_and(|id| id != old.uid && id != old.euid && id != old.suid)
+        };
+        if !privileged && (outside(ruid) || outside(euid) || outside(suid)) {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = ruid {
+            self.uid = id;
+        }
+        if let Some(id) = euid {
+            self.euid = id;
+        }
+        if let Some(id) = suid {
+            self.suid = id;
+        }
+        self.fsuid = self.euid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setresgid(
+        &mut self,
+        rgid: Option<u32>,
+        egid: Option<u32>,
+        sgid: Option<u32>,
+    ) -> KernelResult<()> {
+        let old = *self;
+        if rgid.is_none() && egid.is_none() && sgid.is_none() {
+            return Ok(());
+        }
+        let privileged = old.has_cap_effective(CAP_SETGID);
+        let outside = |id: Option<u32>| {
+            id.is_some_and(|id| id != old.gid && id != old.egid && id != old.sgid)
+        };
+        if !privileged && (outside(rgid) || outside(egid) || outside(sgid)) {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(id) = rgid {
+            self.gid = id;
+        }
+        if let Some(id) = egid {
+            self.egid = id;
+        }
+        if let Some(id) = sgid {
+            self.sgid = id;
+        }
+        self.fsgid = self.egid;
+        fixup_caps_after_uid_change(self, &old);
+        Ok(())
+    }
+
+    fn apply_setfsuid(&mut self, uid: u32) -> u32 {
+        let old_fsuid = self.fsuid;
+        if uid == u32::MAX {
+            return old_fsuid;
+        }
+        let allowed = uid == self.uid
+            || uid == self.euid
+            || uid == self.suid
+            || uid == self.fsuid
+            || self.has_cap_effective(CAP_SETUID);
+        if allowed && uid != self.fsuid {
+            self.fsuid = uid;
+            fixup_caps_after_fsuid_change(self, old_fsuid);
+        }
+        old_fsuid
+    }
+
+    fn apply_setfsgid(&mut self, gid: u32) -> u32 {
+        let old_fsgid = self.fsgid;
+        if gid == u32::MAX {
+            return old_fsgid;
+        }
+        let allowed = gid == self.gid
+            || gid == self.egid
+            || gid == self.sgid
+            || gid == self.fsgid
+            || self.has_cap_effective(CAP_SETGID);
+        if allowed && gid != self.fsgid {
+            self.fsgid = gid;
+        }
+        old_fsgid
+    }
+}
 
 /// `setuid(uid)`.
 pub(super) fn sys_setuid(uid: u64) -> i64 {
@@ -306,5 +561,202 @@ mod tests {
         assert_eq!(creds.apply_setfsuid(1000), 0);
         assert_eq!(creds.fsuid, 1000);
         assert_eq!(creds.caps.ambient, 0);
+    }
+
+    fn unprivileged() -> Credentials {
+        let mut creds = Credentials::root();
+        creds.uid = 1000;
+        creds.euid = 1000;
+        creds.suid = 1000;
+        creds.gid = 1000;
+        creds.egid = 1000;
+        creds.sgid = 1000;
+        creds.fsuid = 1000;
+        creds.fsgid = 1000;
+        creds.caps = crate::kernel_services::process::CapabilitySets::empty();
+        creds
+    }
+
+    #[test]
+    fn privileged_setuid_moves_real_effective_and_saved() {
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(
+            (creds.uid, creds.euid, creds.suid, creds.fsuid),
+            (1000, 1000, 1000, 1000)
+        );
+        assert_eq!(
+            (creds.gid, creds.egid, creds.sgid, creds.fsgid),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn unprivileged_setuid_only_matches_current_ids() {
+        let mut creds = unprivileged();
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(creds.apply_setuid(2000), Err(KernelError::NotPermitted));
+        assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 1000, 1000));
+
+        let mut creds = unprivileged();
+        creds.suid = 2000;
+        assert_eq!(creds.apply_setuid(2000), Ok(()));
+        assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 2000, 2000));
+    }
+
+    #[test]
+    fn setreuid_uses_sentinels_and_updates_the_saved_id() {
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setreuid(Some(100), Some(200)), Ok(()));
+        assert_eq!((creds.uid, creds.euid, creds.suid), (100, 200, 200));
+        assert_eq!(creds.fsuid, 200);
+
+        let mut creds = unprivileged();
+        creds.suid = 0;
+        assert_eq!(creds.apply_setreuid(Some(1000), None), Ok(()));
+        assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 1000, 1000));
+    }
+
+    #[test]
+    fn setresuid_sentinel_leaves_ids_untouched() {
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setresuid(None, Some(1000), None), Ok(()));
+        assert_eq!((creds.uid, creds.euid, creds.suid), (0, 1000, 0));
+        assert_eq!(creds.fsuid, 1000);
+
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setresgid(None, Some(1000), Some(2000)), Ok(()));
+        assert_eq!((creds.gid, creds.egid, creds.sgid), (0, 1000, 2000));
+        assert_eq!(creds.fsgid, 1000);
+    }
+
+    #[test]
+    fn setresuid_rejects_unprivileged_foreign_ids_without_partial_updates() {
+        let mut creds = unprivileged();
+        assert_eq!(
+            creds.apply_setresuid(Some(2000), None, None),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            creds.apply_setresgid(None, Some(2000), None),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(creds, unprivileged());
+
+        assert_eq!(creds.apply_setresuid(Some(1000), None, None), Ok(()));
+        assert_eq!(creds.apply_setresgid(Some(1000), None, None), Ok(()));
+    }
+
+    #[test]
+    fn setregid_updates_the_saved_group_and_filesystem_id() {
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setregid(Some(100), Some(200)), Ok(()));
+        assert_eq!((creds.gid, creds.egid, creds.sgid), (100, 200, 200));
+        assert_eq!(creds.fsgid, 200);
+    }
+
+    #[test]
+    fn setuid_away_from_root_drops_permitted_and_effective() {
+        let mut creds = Credentials::root();
+        creds.caps.ambient = 1 << abi_linux::caps::CAP_CHOWN;
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(creds.caps.permitted, 0);
+        assert_eq!(creds.caps.effective, 0);
+        assert_eq!(creds.caps.ambient, 0);
+    }
+
+    #[test]
+    fn keepcap_flags_preserve_permitted_but_clear_effective() {
+        use crate::kernel_services::process::PrivilegePolicy;
+        let mut creds = Credentials::root();
+        creds.policy.insert(PrivilegePolicy::KEEP_CAPS);
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(
+            creds.caps.permitted,
+            crate::kernel_services::process::CapabilitySets::ALL_KNOWN
+        );
+        assert_eq!(creds.caps.effective, 0);
+
+        let mut creds = Credentials::root();
+        creds
+            .policy
+            .insert(PrivilegePolicy::RETAIN_CAPS_ON_ID_CHANGE);
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(
+            creds.caps.permitted,
+            crate::kernel_services::process::CapabilitySets::ALL_KNOWN
+        );
+        assert_eq!(creds.caps.effective, 0);
+    }
+
+    #[test]
+    fn frozen_id_fixup_preserves_every_capability_set() {
+        use crate::kernel_services::process::PrivilegePolicy;
+        let mut creds = Credentials::root();
+        creds.policy.insert(PrivilegePolicy::FREEZE_ID_FIXUP);
+        creds.caps.ambient = 1 << abi_linux::caps::CAP_CHOWN;
+        assert_eq!(creds.apply_setuid(1000), Ok(()));
+        assert_eq!(
+            creds.caps.permitted,
+            crate::kernel_services::process::CapabilitySets::ALL_KNOWN
+        );
+        assert_eq!(
+            creds.caps.effective,
+            crate::kernel_services::process::CapabilitySets::ALL_KNOWN
+        );
+        assert_eq!(creds.caps.ambient, 1 << abi_linux::caps::CAP_CHOWN);
+    }
+
+    #[test]
+    fn returning_to_root_promotes_permitted_into_effective() {
+        let mut creds = unprivileged();
+        creds.caps.permitted = (1 << abi_linux::caps::CAP_CHOWN) | (1 << CAP_SETUID);
+        creds.caps.effective = 1 << CAP_SETUID;
+        assert_eq!(creds.apply_setresuid(None, Some(0), None), Ok(()));
+        assert_eq!(creds.euid, 0);
+        assert_eq!(creds.fsuid, 0);
+        assert_eq!(creds.caps.effective, creds.caps.permitted);
+    }
+
+    #[test]
+    fn ambient_is_cleared_when_euid_or_fsuid_leave_root() {
+        let mut creds = Credentials::root();
+        creds.caps.ambient = 1 << abi_linux::caps::CAP_CHOWN;
+        assert_eq!(creds.apply_setresuid(None, Some(1000), None), Ok(()));
+        assert_eq!(creds.caps.ambient, 0);
+
+        let mut creds = Credentials::root();
+        creds.caps.ambient = 1 << abi_linux::caps::CAP_CHOWN;
+        assert_eq!(creds.apply_setfsuid(1000), 0);
+        assert_eq!(creds.fsuid, 1000);
+        assert_eq!(creds.caps.ambient, 0);
+    }
+
+    #[test]
+    fn setfsuid_returns_the_previous_id_and_respects_the_allowed_set() {
+        let mut creds = Credentials::root();
+        assert_eq!(creds.apply_setfsuid(1000), 0);
+        assert_eq!(creds.fsuid, 1000);
+        assert_eq!(creds.apply_setfsuid(1000), 1000);
+
+        let mut creds = unprivileged();
+        creds.suid = 0;
+        assert_eq!(creds.apply_setfsuid(2000), 1000);
+        assert_eq!(creds.fsuid, 1000);
+        assert_eq!(creds.apply_setfsuid(2000), 1000);
+        assert_eq!(creds.apply_setfsuid(0), 1000);
+        assert_eq!(creds.fsuid, 0);
+        assert_eq!(creds.apply_setfsuid(u32::MAX), 0);
+        assert_eq!(creds.fsuid, 0);
+    }
+
+    #[test]
+    fn gid_changes_do_not_touch_capabilities() {
+        let mut creds = Credentials::root();
+        creds.caps.effective = 1 << abi_linux::caps::CAP_SETGID;
+        creds.caps.permitted = 1 << abi_linux::caps::CAP_SETGID;
+        assert_eq!(creds.apply_setgid(1000), Ok(()));
+        assert_eq!(creds.caps.effective, 1 << abi_linux::caps::CAP_SETGID);
+        assert_eq!(creds.caps.permitted, 1 << abi_linux::caps::CAP_SETGID);
     }
 }

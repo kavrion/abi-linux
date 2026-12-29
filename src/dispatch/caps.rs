@@ -319,6 +319,7 @@ const _: () = assert!(CAP_LAST_CAP < 64);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::cred::CredentialTransitions;
     use abi_linux::caps::CAP_CHOWN;
     use abi_linux::syscall::nr;
 

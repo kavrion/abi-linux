@@ -543,8 +543,13 @@ pub(crate) fn sys_mknod(ptr: u64, mode: u64, dev: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::kernel_services::vfs::mknod(&absolute, super::masked_mknod_mode(mode as u32), dev)
-    {
+    let (major, minor) = crate::linux_views::uapi::decode_dev(dev);
+    let neutral_dev = crate::kernel_services::fs::vfs::device_number(major, minor);
+    match crate::kernel_services::vfs::mknod(
+        &absolute,
+        super::masked_mknod_mode(mode as u32),
+        neutral_dev,
+    ) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -564,8 +569,13 @@ pub(crate) fn sys_mknodat(dirfd: u64, ptr: u64, mode: u64, dev: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    match crate::kernel_services::vfs::mknod(&absolute, super::masked_mknod_mode(mode as u32), dev)
-    {
+    let (major, minor) = crate::linux_views::uapi::decode_dev(dev);
+    let neutral_dev = crate::kernel_services::fs::vfs::device_number(major, minor);
+    match crate::kernel_services::vfs::mknod(
+        &absolute,
+        super::masked_mknod_mode(mode as u32),
+        neutral_dev,
+    ) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -657,12 +667,17 @@ pub(crate) fn sys_truncate(ptr: u64, length: u64) -> i64 {
 /// `fallocate(fd, mode, offset, len)`: reserve space for a regular file.
 ///
 /// The ABI uses signed `loff_t` values: negative arguments and a non-positive
-/// length are `EINVAL`. Only mode 0 and `FALLOC_FL_KEEP_SIZE` are accepted by
-/// the VFS helper; other modes report `EOPNOTSUPP`.
+/// length are `EINVAL`. Only mode 0 and `FALLOC_FL_KEEP_SIZE` are accepted;
+/// other modes report `EOPNOTSUPP`.
 pub(crate) fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
+    const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
     let Ok(mode) = u32::try_from(mode) else {
         return Errno::EINVAL.as_i64();
     };
+    if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+        return Errno::EOPNOTSUPP.as_i64();
+    }
+    let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
     let Ok(offset) = i64::try_from(offset) else {
         return Errno::EINVAL.as_i64();
     };
@@ -675,7 +690,7 @@ pub(crate) fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
     let slot = crate::kernel_services::process::current_resource_slot()
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
-    match crate::kernel_services::fd::fd_fallocate(slot, fd, mode, offset as u64, len as u64) {
+    match crate::kernel_services::fd::fd_fallocate(slot, fd, keep_size, offset as u64, len as u64) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }

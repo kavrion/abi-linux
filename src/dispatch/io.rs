@@ -14,9 +14,21 @@ static DEVICE_HOOKS: AtomicBool = AtomicBool::new(false);
 
 fn ensure_device_hooks() {
     if !DEVICE_HOOKS.load(Ordering::Acquire) && !DEVICE_HOOKS.swap(true, Ordering::AcqRel) {
+        install_device_policy();
         input::install_hooks();
         drm::install_hooks();
     }
+}
+
+/// Install device numbering and lifecycle policy before devices are opened.
+///
+/// Boot composition should call this from
+/// `dispatch::install_kernel_hooks()` so node numbers, DRM master/auth
+/// lifecycle hooks and firmware paths exist before `drm::init()` and the
+/// first `/dev/input/eventN` or `/dev/dri/*` open.
+pub(crate) fn install_device_policy() {
+    input::install_device_policy();
+    drm::install_device_policy();
 }
 
 use abi_linux::Errno;
@@ -914,6 +926,45 @@ fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
     }
 }
 
+/// Linux block-device ioctl numbers handled by [`block_device_ioctl`].
+const BLKROSET: u32 = 0x125d;
+const BLKROGET: u32 = 0x125e;
+const BLKRRPART: u32 = 0x125f;
+const BLKGETSIZE: u32 = 0x1260;
+const BLKFLSBUF: u32 = 0x1261;
+const BLKSSZGET: u32 = 0x1268;
+const BLKGETSIZE64: u32 = 0x8008_1272;
+const BLKPBSZGET: u32 = 0x127b;
+
+fn block_device_ioctl(
+    device: &dyn crate::kernel_services::fs::block::BlockDevice,
+    size: u64,
+    request: u32,
+    arg: u64,
+) -> Result<(), Errno> {
+    match request {
+        BLKGETSIZE64 => {
+            crate::kernel_services::user_mem::write_user(arg, size).map_err(Errno::from)
+        }
+        BLKGETSIZE => {
+            let sectors = size / u64::from(crate::kernel_services::fs::block::BLOCK_SIZE);
+            crate::kernel_services::user_mem::write_user(arg, sectors).map_err(Errno::from)
+        }
+        BLKSSZGET | BLKPBSZGET => {
+            crate::kernel_services::user_mem::write_user(arg, device.block_size())
+                .map_err(Errno::from)
+        }
+        BLKROGET => {
+            let read_only = i32::from(!device.is_writable());
+            crate::kernel_services::user_mem::write_user(arg, read_only).map_err(Errno::from)
+        }
+        BLKROSET => Ok(()),
+        BLKFLSBUF => device.flush().map_err(Errno::from),
+        BLKRRPART => device.ioctl(request, arg).map(|_| ()).map_err(Errno::from),
+        _ => device.ioctl(request, arg).map(|_| ()).map_err(Errno::from),
+    }
+}
+
 /// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
 ///
 /// PTY descriptors keep their own terminal state and implement the pty master
@@ -1006,8 +1057,13 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
     }
-    match crate::kernel_services::fd::fd_block_ioctl(slot, fd, request32, arg) {
-        Ok(Some(result)) => return result,
+    match crate::kernel_services::fd::fd_block_device(slot, fd) {
+        Ok(Some((device, size))) => {
+            return match block_device_ioctl(device.as_ref(), size, request32, arg) {
+                Ok(()) => 0,
+                Err(errno) => errno.as_i64(),
+            };
+        }
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
     }

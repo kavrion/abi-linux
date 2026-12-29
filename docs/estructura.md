@@ -62,17 +62,25 @@ exponer `process::test_support`, `vfs::TEST_LOCK`, etc., y `lib.rs` hace
 
 | Archivo | Líneas | Responsabilidad | API principal |
 |---|---:|---|---|
-| `lib.rs` | 50 | Declara módulos, aplica `no_std`/`forbid(unsafe_code)` fuera de tests, gatea `dispatch`, `signal_frame` y el motor seccomp con `kernel-adapter`, reexporta `kernel_services` con la feature y reexporta la superficie base. | `ErrnoExt`, `Errno`, `Result`, `LinuxPersonality`, `LinuxSyscallHandler`, `CloneArgs`, `Gid`, `Ino`, `Mode`, `Off`, `Pid`, `Size`, `SyscallResult`, `Uid`, `kernel_services`. |
-| `dispatch/` | más de 130 archivos `.rs` | Adaptador kernel Linux movido del antiguo `kernel/src/syscall/`: handlers sobre `kernel-services`, wrappers `Errno` (`dispatch/user.rs`), completions de sleep/pending, codecs Linux (`waitid`/`wait4`, signalfd, inotify, timerfd, señales, poll/select y SysV IPC) e instalación de hooks. Aloja toda la uAPI Linux extraída: `net/{sockopt_uapi.rs,cmsg.rs,unix_addr.rs,netlink_uapi.rs,netlink/{wire,generic,uevent,route/**}}` (rtnetlink/genetlink/uevent y `linux_errno`), `io/input.rs`/`io/input/{hid,firmware}` y `io/drm/{uapi.rs,ioctl_numbers.rs,convert.rs,gem,kms,props,atomic,syncobj,wire,user}.rs`, `io/console.rs` (`termios`/`termios2`/`winsize`/`c_cc`/ioctls `TC*`/`TIOC*`/`VT_*`/`KD*`), `process/rlimit.rs`, `process/exec/{linux_elf,auxv}` y `exec_format.rs`, `fs/mount.rs`/`mount_api.rs` (`MS_*`/`MNT_*`/`MOUNT_ATTR_*`/`MOVE_MOUNT_*`/`OPEN_TREE_*`/`fsconfig`/`at`, `fchmodat2`), `poll.rs`/`select.rs` (layouts Linux, límite 1024 y rutas especiales), `sysvipc/{uapi,message,semaphore}.rs` y `time/{itimer,posix}.rs`. | `dispatch()`, `install_result_encoder()`, `install_kernel_hooks()` y módulos `fs`, `process`, `net`, `io`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `inotify`, `misc`, `user`, etc. |
-| `dispatch/process/exec/` | 4 archivos, 701 en total | Formato de ejecución Linux x86_64 instalado por hooks en `kernel-services`: parseo/validación ELF64, `PT_INTERP`/límite de path, prefijo de ficheros grandes, perfil `AT_*`/HWCAP/CLKTCK y stack SysV; tests de layout/interpreter/auxv. | `install_hooks()`, `FORMAT`, `parse_image`, `required_prefix_bytes`, `profile`. |
+| `lib.rs` | 60 | Declara módulos, aplica `no_std`/`forbid(unsafe_code)` fuera de tests, gatea `dispatch`, `signal_frame` y el motor seccomp con `kernel-adapter`, reexporta `kernel_services` con la feature y reexporta la superficie base. | `ErrnoExt`, `Errno`, `Result`, `LinuxPersonality`, `LinuxSyscallHandler`, `CloneArgs`, `Gid`, `Ino`, `Mode`, `Off`, `Pid`, `Size`, `SyscallResult`, `Uid`, `kernel_services`. |
+| `dispatch/` | 136 archivos `.rs` | Adaptador kernel Linux movido del antiguo `kernel/src/syscall/`: handlers sobre `kernel-services`, wrappers `Errno` (`dispatch/user.rs`), completions de sleep/pending, codecs Linux (`waitid`/`wait4`, signalfd, inotify, timerfd, señales, poll/select y SysV IPC) e instalación de hooks. Aloja toda la uAPI y política Linux extraída: red (`net/{sockopt_uapi,cmsg,unix_addr,netlink_uapi,netlink/{wire,generic,uevent,route/**}}`, mapeo rtnetlink en `netlink/route/linux.rs`, codecs de ruta en `route/{wire,route_wire}.rs` y `net.rs` con `pending_address_writer`), input/DRM/consola (`io/{input,input/{uapi,hid,firmware},drm/{uapi,ioctl_numbers,convert,gem,kms,props,atomic,syncobj,wire,user,master},console}.rs` y `io.rs` con `BLK*`/`fd_block_device`), proceso/exec/rlimit/credenciales (`process/{priority,rlimit,exec/{linux_elf,auxv}}`, `exec_format.rs`, `process.rs` con wait status y `cred.rs` con `CredentialTransitions`), montajes/FS (`fs/{mount,mount_api,fd_seals,meta,mutate,io}.rs`, `mount_api.rs`, `namespace.rs`; layout raíz Linux, montajes virtuales, cgroup, autorizaciones, nodo socket, `FsContextHook`, tmpfs `mode=1777`, `F_SEAL_*`, `encode_linux_dev` y `dev_t` neutral), `misc.rs` (`EFD_*`/`EventfdFlags`), `poll.rs`/`select.rs` (layouts Linux, límite 1024 y rutas especiales), `sysvipc/{uapi,message,semaphore}.rs` y `time/{itimer,posix}.rs`. | `dispatch()`, `install_result_encoder()`, `install_kernel_hooks()`, `io::install_device_policy()` y módulos `fs`, `process`, `net`, `io`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `inotify`, `namespace`, `cred`, `misc`, `user`, etc. |
+| `dispatch/process/exec/` | 4 archivos, 821 en total | Formato de ejecución Linux x86_64 instalado por hooks en `kernel-services`: `linux_elf.rs` posee el parseo/validación ELF64, `PT_INTERP`/límite de path, prefijo de ficheros grandes y rechazo W^X de `PT_LOAD`; `auxv.rs` define el perfil `AT_*`/HWCAP/CLKTCK; `mod.rs` instala hooks, política W+X de mapeo anónimo privado, prioridad CFS y umask `0o022`; tests de layout/interpreter/auxv. El neutral `dynamic::plan_main_image` permanece en services. | `install_hooks()`, `FORMAT`, `parse_image`, `required_prefix_bytes`, `profile`. |
+| `dispatch/process/priority.rs` | 120 | Tabla CFS Linux y mapeo `nice` (-20..=19) sobre los niveles neutrales; instala `set_priority_weight_hook`. | `nice_for_pid`, `set_nice_for_pid`, `install_hooks` (internos). |
+| `dispatch/fs/fd_seals.rs` | 93 | Codec Linux `F_SEAL_*` ↔ `SealSet`/`SealCodec` para el servicio neutral de descriptors. | `install_hooks` (interno). |
+| `dispatch/fs/mount.rs` | 611 | Decodificación Linux de `mount`/`umount2`/`mount_setattr` y hooks de layout raíz, montajes virtuales `proc`/`sysfs`/`devpts`/`cgroup2`, cleanup cgroup, autorizaciones `mount`/`mknod`/capability, modo de nodo socket, `FsContextHook` e inyección de `mode=1777` en tmpfs cuando falta `mode=`. | `sys_mount`, `sys_umount2`, `install_hooks` (parcial). |
+| `dispatch/io/` | 1502 (`io.rs`), `drm/master.rs` 155, `input/uapi.rs` 98 | `io.rs` resuelve `read`/`write`/`ioctl`/`fcntl` y los ioctls `BLK*` sobre `fd_block_device`; `io/drm/master.rs` conserva master/auth/VT y permisos de render node; `io/input/uapi.rs` define `input_event`/`input_absinfo`, `EV_*` y ioctls `EVIOC*`; `io::install_device_policy()` instala nodos input 13/64, firmware, DRM 226/0/128 y hooks de lifecycle/VT. | `sys_read`, `sys_write`, `sys_ioctl`, `install_device_policy` y módulos `console`, `drm`, `input`, `klog`. |
+| `dispatch/net/netlink/route/linux.rs` | 461 | Mapeo único entre los números/wire Linux (`AF_*`, `ARPHRD_*`, `IFF_*`, `IF_OPER_*`, `RT_SCOPE_*`, `RTPROT_*`, `RTN_*`, `RT_TABLE_*`, `NUD_*`) y el modelo neutral de rutas; `route/wire.rs` y `route/route_wire.rs` son los codecs de mensajes rtnetlink. | `family_to_wire`/`_from_wire`, `link_flags_*`, `operstate_*`, `scope_*`, `protocol_*`, `table_*`, `neighbor_state_*`, `request_kind_*`, `kind_*` (internos). |
+| `dispatch/net.rs` | 5074 | Syscalls de sockets IPv4/UNIX/netlink y codecs de `sockaddr`; instala hooks de netlink y el `pending_address_writer` para completar `sockaddr_un`/`sockaddr_in` diferidos. | `sys_socket`, `sys_bind`, `sys_connect`, `sys_sendmsg`, `sys_recvmsg`, `sys_setsockopt`, `install_hooks`. |
+| `dispatch/cred.rs` | 762 | Implementa `CredentialTransitions` con reglas POSIX/Linux de `setuid`/`setgid`/`setreuid`/`setresuid`/`setfsuid` y fixups de capabilities. | `CredentialTransitions` (interno). |
+| `linux_views/sysfs/uevent.rs` | 147 | Parser Linux de escrituras sintéticas `uevent` (`add`/`remove`/`change`/`move`/`online`/`offline`/`bind`/`unbind`, UUID y `KEY=VALUE`); `kernel-fs` solo conserva modelo neutral y hook `emit`. | `parse`, `ParsedWrite`, `ALL_ACTIONS` (internos). |
 | `caps.rs` | 180 | Capabilities Linux x86_64, versiones de `capget`/`capset` y layouts de usuario. | `CAP_LAST_CAP`, `CAP_*`, `LINUX_CAPABILITY_VERSION_1/2/3`, `capability_data_entries`, `CapUserHeader`, `CapUserData`. |
 | `convert.rs` | 317 | Puente auditado entre `KvError` y `Errno`. | `From<KvError> for Errno`, `From<Errno> for KvError`, `ErrnoExt`, `result`. |
 | `errno.rs` | 223 | Números de error Linux x86_64 y conversiones enteras. | `Errno` (`repr(i32)`), `Result`, `as_i32`, `as_i64`, `from_i32`. |
 | `flags.rs` | 248 | Flags Linux-only y reexportación de los neutrales. | `OpenFlags`/`AccessMode`/`xattr`/`XATTR_*` (reexport), `MapFlags`, `ProtFlags`, `CloneFlags`, `StatxMask`, `EpollFlags`, `FutexFlags`. |
 | `identity.rs` | 30 | Identidad Linux: reexporta la de producto y fija `SYSNAME`. | `SYSNAME`, `PRODUCT`, `PRODUCT_VERSION`, `RELEASE`, `VERSION`, `MACHINE`, `VERSION_LINE`, `OS_RELEASE`, `VERSION_SYSCTL`. |
-| `linux_entry.rs` (feature `kernel-adapter`) | 150 | Instala la política de entrada Linux en `kernel-core`: `SyscallEntryLayout` (`rax`/`rdi,rsi,rdx,r10,r8,r9`/`rax`, `FMASK=0x257fd5`), hook `int 0x80` y `WriteExecutePolicy::AllowUser`. | `LINUX_FMASK`, `LINUX_ENTRY_LAYOUT`, `install`, `uninstall`, `dispatch_int80`. |
-| `linux_views/` (feature `kernel-adapter`) | `proc/` + `sysfs/` + `cgroup2/` + `devfs/` + `devpts/` + `kmsg.rs` + `uapi.rs` | Vistas virtuales Linux instaladas en los contenedores neutrales de `kernel-fs` mediante hooks (`set_root_hook`, catálogo devfs, convenciones devpts): árbol y formateadores de `/proc` y `/proc/sys`, catálogo/atributos/uevent de `/sys` (input/net/drm_connectors/vt), controladores y estado de cgroup2, catálogo fijo de `/dev` (nodos, modos, mayores/menores, TPM, enlaces estándar), driver y numeración de `devpts`, `/dev/kmsg` (formato 1:11), `/proc/kmsg` y constantes uAPI (`TASK_COMM_LEN`, `PID_MAX`, mayores, rutas, `encode_dev`/`decode_dev`). Conserva los tests de conformidad de formato/layout de las vistas (130+ movidos de fs/servicios). | `install()`, `uninstall()`, `proc::{ProcBackend, ProcProcess, ProcFdInfo, ProcIdentity, set_proc_identity, set_task_comm_limit, set_pid_max, ...}`, `sysfs::SysFs`, `cgroup2::{Cgroup2Fs, Cgroup2Mount, CgroupHandle, CONTROLLERS}`, `devfs::{install, install_catalog, STATIC_LINKS}`, `devpts::{DevPtsFs, ptmx_device_numbers, slave_device_numbers}`, `kmsg::install`, `uapi::*`. |
-| `security_uapi/` (feature `kernel-adapter`) | 3 archivos | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec; registra `ExecPolicyHook`/`FilePrivilegeReader` y `PrivilegePolicy` en servicios. | `install_hooks()`, `file_caps`, `securebits`. |
+| `linux_entry.rs` (feature `kernel-adapter`) | 151 | Instala la política de entrada Linux en `kernel-core`: `SyscallEntryLayout` (`rax`/`rdi,rsi,rdx,r10,r8,r9`/`rax`, `FMASK=0x257fd5`), hook `int 0x80` y `WriteExecutePolicy::AllowUser` (única instalación de `AllowUser`; el default de core es `Strict`). | `LINUX_FMASK`, `LINUX_ENTRY_LAYOUT`, `install`, `uninstall`, `dispatch_int80`. |
+| `linux_views/` (feature `kernel-adapter`) | `proc/` + `sysfs/` + `cgroup2/` + `devfs/` + `devpts/` + `kmsg.rs` + `uapi.rs` | Vistas virtuales Linux instaladas en los contenedores neutrales de `kernel-fs` mediante hooks (`set_root_hook`, catálogo devfs, convenciones devpts): árbol y formateadores de `/proc` y `/proc/sys`, catálogo/atributos/uevent de `/sys` (input/net/drm_connectors/vt), parser Linux de `uevent` en `sysfs/uevent.rs`, controladores y estado de cgroup2, catálogo fijo de `/dev` (nodos, modos, mayores/menores, TPM, enlaces estándar), driver y numeración de `devpts` usando `device_number` neutral como `encode_rdev`, `/dev/kmsg` (formato 1:11), `/proc/kmsg` y constantes uAPI (`TASK_COMM_LEN`, `PID_MAX`, mayores, rutas, `encode_dev`/`decode_dev`). Conserva los tests de conformidad de formato/layout de las vistas (130+ movidos de fs/servicios). | `install()`, `uninstall()`, `proc::{ProcBackend, ProcProcess, ProcFdInfo, ProcIdentity, set_proc_identity, set_task_comm_limit, set_pid_max, ...}`, `sysfs::{SysFs, uevent}`, `cgroup2::{Cgroup2Fs, Cgroup2Mount, CgroupHandle, CONTROLLERS}`, `devfs::{install, install_catalog, STATIC_LINKS}`, `devpts::{DevPtsFs, ptmx_device_numbers, slave_device_numbers}`, `kmsg::install`, `uapi::*`. |
+| `security_uapi/` (feature `kernel-adapter`) | 4 archivos | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec; registra `ExecPolicyHook`/`FilePrivilegeReader` y `PrivilegePolicy` en servicios. | `install_hooks()`, `file_caps`, `securebits`. |
 | `mount.rs` | 102 | API nueva de montaje Linux y alias `MOUNT_ATTR_*`. | `MOUNT_ATTR_*`, `FSOPEN_CLOEXEC`, `FSMOUNT_CLOEXEC`, `OPEN_TREE_*`, `AT_*`, `MountAttr`, `MOVE_MOUNT_*`, `fsconfig::*`. |
 | `personality.rs` | 93 | Adaptador `AbiPersonality` para la personalidad Linux. | `LinuxSyscallHandler`, `LinuxPersonality` (`new`, `descriptor`, `error_value`, `dispatch`). |
 | `quota.rs` | 113 | ABI de cuotas Linux (`quotactl_fd`, `dqblk`). | `USRQUOTA`/`GRPQUOTA`/`PRJQUOTA`/`MAXQUOTAS`, `qcmd`, `Q_*`, `QIF_*`, `Dqblk` (72 bytes). |
@@ -83,14 +91,13 @@ exponer `process::test_support`, `vfs::TEST_LOCK`, etc., y `lib.rs` hace
 | `statfs.rs` | 91 | Magias de filesystem y bits de `f_flags`. | `*_MAGIC`, módulo `st`. |
 | `structs.rs` | 671 | Estructuras `repr(C)` que cruzan la syscall Linux x86_64; reexporta `Timespec` y define localmente todos los layouts POSIX/Linux movidos desde neutral. | `Timespec` (reexport); `Timeval`, `Rlimit`, `Itimerspec`, `Itimerval`, `Termios`, `WinSize`, `SignalfdSiginfo`, `UtsName`, `SigEvent`, `SockaddrIn`, `Stat`, `OpenHow`, `XattrArgs`, `IoVec`, `PollFd`, `Fsid`, `Statfs`, `SockaddrNl`, `SockaddrUn`, `StatxTimestamp`, `Statx`, `EpollEvent`, `CloneArgs`, `LinuxDirent`, `LinuxDirent64`, `Ucred`, `CmsgHdr`. |
 | `syscall.rs` | 473 | Números de syscall Linux x86_64 y constantes de dominios asociados. | `MAX_NR=466`, `nr::*`, `inotify::*`, `ioprio::*`, `waitid::*`. |
-| `time.rs` | 33 | Relojes, flags de timerfd y reexport de `kavrion_abi::time` y de `structs`. | `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC_U64`, `tfd::*`, `Timespec`, `Timeval`, `Itimerspec`, `Itimerval`. |
-| `types.rs` | 72 | Reexporta escalares neutrales y añade constantes de argumentos Linux y `SEEK_DATA`/`SEEK_HOLE`. | `Pid`..`ClockId`, `seek` (módulo Linux con `SET`/`CUR`/`END` neutrales y `DATA`/`HOLE`), `SyscallResult`, `STD*_FILENO`, módulos `at`, `wait`, `rename`. |
+| `time.rs` | 34 | Relojes, flags de timerfd y reexport de `kavrion_abi::time` y de `structs`. | `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC_U64`, `tfd::*`, `Timespec`, `Timeval`, `Itimerspec`, `Itimerval`. |
+| `types.rs` | 82 | Reexporta escalares neutrales y añade constantes de argumentos Linux y `SEEK_DATA`/`SEEK_HOLE`. | `Pid`..`ClockId`, `seek` (módulo Linux con `SET`/`CUR`/`END` neutrales y `DATA`/`HOLE`), `SyscallResult`, `STD*_FILENO`, módulos `at`, `wait`, `rename`. |
 | `user_runtime/` (feature `user-runtime`) | 3 archivos | Runtime Linux opcional movido de `kernel-user`: wrappers `syscall` Linux, E/S y plan de init. | `rt::*` (`write`, `read`, `exit`, `getpid`, ...), `io::*`, `init::*`. |
 
-Total de `src/` de contrato y codecs (sin `dispatch/` ni `seccomp/`): unas
-3420 líneas (incluye `signal_frame.rs`); `seccomp/` suma 1041 líneas;
-`src/` suma 212 archivos `.rs` y `src/dispatch/` 131 archivos del antiguo
-dispatcher Linux más la uAPI extraída de servicios/fs/net/gfx/drivers.
+`src/` suma 218 archivos `.rs` y unas 22440 líneas; `src/dispatch/` aporta 136
+archivos (antiguo dispatcher Linux más la uAPI/políticas extraídas de
+core/services/fs/net/gfx/drivers) y `seccomp/` suma 1041 líneas.
 
 ## 3. Mapa de módulos
 
@@ -173,12 +180,19 @@ documentación de `contrato.md`/`tecnica.md`. El registro y enrutado viven en
 - El estado de procesos/FD/VFS/red/consola/tiempos vive en `kernel-services`;
   cuando un servicio necesite un formato o política ABI, añade un hook neutral
   en `kernel-services` y regístralo desde `dispatch/mod.rs::install_kernel_hooks()`
-  (result encoder, política seccomp, exec-formato `ImageFormat`/`AuxvProfile`/
-  `ScriptInvocationHook`, `security_uapi`, `waitid`/`wait4`, signal-wait,
-  signalfd, inotify, poll/select, SysV IPC y signal-frame) o desde
-  `linux_views::install()` para vistas. Los layouts Linux de esos formatos se
-  implementan aquí (`dispatch/*`, `signal_frame.rs`, `security_uapi/`,
-  `linux_views/`), nunca en services.
+  (result encoder, hooks de red y `pending_address_writer`,
+  `io::install_device_policy()` para nodos input/firmware/DRM y lifecycle/VT,
+  hooks de política seccomp `reset`/`inherit`, exec-formato
+  `ImageFormat`/`AuxvProfile`/`ScriptInvocationHook` —que además instala montaje,
+  prioridad CFS y umask `0o022`—, `security_uapi`, `waitid`/`wait4`,
+  signal-wait, signalfd, inotify, poll/select, SysV IPC y signal-frame) o desde
+  `linux_views::install()` para vistas. Los layouts y políticas Linux de esos
+  formatos se implementan aquí (`dispatch/*`, `signal_frame.rs`,
+  `security_uapi/`, `linux_views/`), nunca en services. La regla W+X de VMA de
+  exec se instala con `set_exec_map_policy`, los sellos con `set_seal_codec`,
+  la autorización de mknod/mount con sus hooks, el layout raíz/montajes
+  virtuales con `vfs::set_*_hook` y las transiciones de credenciales viven en
+  `dispatch/cred.rs`.
 - `seccomp/engine.rs` solo se compila con `kernel-adapter`; el contrato
   `seccomp/abi.rs` debe seguir compilando sin features. `signal_frame.rs` es
   `#[cfg(feature = "kernel-adapter")]`.
@@ -215,9 +229,9 @@ documentación de `contrato.md`/`tecnica.md`. El registro y enrutado viven en
 | `time` | 1 | `Timespec::from_nanos` y `as_nanos` sobre el tipo neutral reexportado. |
 | `types` | 2 | Transparencia de newtypes reexportados y constantes `AT_*`. |
 | `lib` | 0 | Solo reexporta. |
-| `dispatch` + tests movidos | incluidos en adaptador (723) | Syscalls y uAPI del adaptador kernel Linux (fs, process, net, io/DRM/input/console, poll/epoll, select, time, sysvipc, signal, inotify, xattr, futex, misc), `security_uapi`, `linux_views` y tests movidos de servicios/fs/net/gfx. |
-| `linux_entry` / `user_runtime` | incluidos en el total | Política de entrada Linux y runtime Linux opcional. |
-| **Total (default: `kernel-adapter` + `user-runtime`)** | **773** | Contrato (50) + adaptador (723: dispatcher, seccomp, `signal_frame`, `security_uapi`, `linux_views`, `linux_entry`, `user_runtime` y tests movidos). |
+| `dispatch` + tests movidos | incluidos en adaptador (761) | Syscalls y uAPI del adaptador kernel Linux (fs, process, net, io/DRM/input/console, poll/epoll, select, time, sysvipc, signal, inotify, xattr, futex, misc, namespace, cred), hooks de mount/device policy y tests movidos de servicios/fs/net/gfx, incluidos los de prioridad CFS, ELF64, `F_SEAL_*`, master/auth DRM y rtnetlink. `security_uapi` y `linux_views` también se incluyen aquí. |
+| `linux_entry` / `user_runtime` | incluidos en el total | Política de entrada Linux (`AllowUser` único) y runtime Linux opcional. |
+| **Total (default: `kernel-adapter` + `user-runtime`)** | **811** | Contrato (50) + adaptador (761: dispatcher, seccomp, `signal_frame`, `security_uapi`, `linux_views`, `linux_entry`, `user_runtime` y tests movidos). |
 | **Total standalone (`--no-default-features`)** | **50** | Solo contrato Linux (incluye los 2 tests de `seccomp::abi`). |
 
 Comandos:
@@ -246,10 +260,14 @@ cargo check -p abi-linux --target x86_64-unknown-none --offline
   `kernel-core` y `kernel-services` (y `pub use kernel_services`). La
   dev-dependency `kernel-services` activa `test-support` para tests. Sin `std`
   fuera de tests ni crates externos.
-- Codecs de `errno` de protocolos de wire: netlink (`linux_errno` y codecs
-  rtnetlink/genetlink/uevent) vive en `dispatch/` de este crate y 9P2000.L
-  (`wire_error`/`map_wire_error`) en `kernel-fs`
-  (`repos/fs/src/ninep/proto.rs`); no son frames ABI de userspace.
+- Codecs de `errno` de protocolos de wire: netlink (`linux_errno`, mapeos
+  rtnetlink en `dispatch/net/netlink/route/linux.rs` y codecs en
+  `route/{wire,route_wire}.rs`, genetlink/uevent) vive en `dispatch/` de este
+  crate y 9P2000.L (`wire_error`/`map_wire_error`) en `kernel-fs`
+  (`repos/fs/src/ninep/wire.rs`); no son frames ABI de userspace. El modelo
+  neutral de rutas queda en `kernel-net` (`network`/`netlink::route`) sin tablas
+  wire; `kernel-fs` mantiene fallbacks neutrales vacíos en
+  `sysfs/fallback.rs` y `devfs/catalog.rs`.
 - Cambios incompatibles con Linux: renumerar syscalls/errores, reordenar campos
   o cambiar tamaños existentes. Si un layout evoluciona, se añade un tipo nuevo.
 
@@ -280,10 +298,11 @@ kernel-user -> kavrion-abi (userland nativo KNA-1; runtime Linux en abi_linux::u
   el `PKGBUILD` de `kavrion-abi-linux` (instala
   `/usr/lib/kavrion/abis/abi-linux/manifest.toml`).
 - Sin dependencias circulares; el grafo de `Cargo.toml` manda.
-- Límite blando de archivo: 600 líneas; duro: 800. `signal_frame.rs` (677)
-  supera el límite blando y `structs.rs` (582), `seccomp/engine.rs` (473) y
-  `seccomp/tests.rs` (417) quedan por debajo; `dispatch/net.rs`,
-  `dispatch/tests.rs` y `dispatch/process.rs` superan el límite de archivo del
-  antiguo dispatcher y son deuda de división por dominio. El contrato
-  (`syscall.rs`, `convert.rs`, `flags.rs`, `errno.rs`) queda dentro del límite
-  blando.
+- Límite blando de archivo: 600 líneas; duro: 800. `signal_frame.rs` (677) y
+  `structs.rs` (671) superan el límite blando; `seccomp/engine.rs` (473) y
+  `seccomp/tests.rs` (417) quedan por debajo. En `dispatch/` son grandes
+  `net.rs` (5074), `io.rs` (1502), `process.rs` (1036), `misc.rs` (918),
+  `cred.rs` (762), `fs/meta.rs` (782), `fs/mutate.rs` (697), `fs/mount.rs` (611)
+  y `dispatch/tests.rs`, deuda de división por dominio. El contrato
+  (`lib.rs`, `convert.rs`, `flags.rs`, `errno.rs`, `syscall.rs`) queda dentro
+  del límite blando.

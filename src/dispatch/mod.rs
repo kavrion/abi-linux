@@ -89,7 +89,8 @@ pub fn install_result_encoder() {
 /// process slot inheritance and destruction.
 pub fn install_kernel_hooks() {
     install_result_encoder();
-    net::netlink_uapi::install();
+    net::install_hooks();
+    io::install_device_policy();
     crate::kernel_services::process::set_policy_reset_hook(crate::seccomp::reset);
     crate::kernel_services::process::set_policy_inherit_hook(crate::seccomp::inherit);
     process::install_exec_format_hook();

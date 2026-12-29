@@ -13,7 +13,7 @@ use kernel_core::mem::Frame;
 use crate::kernel_services::process::inherit_priority;
 use crate::kernel_services::process::{
     Credentials, ProcessExitStatus, Wait4Options, WaitEvent, WaitEventKind, WaitOptions,
-    WaitSelector, nice_for_pid, set_nice_for_pid,
+    WaitSelector,
 };
 
 use super::decode_pid;
@@ -21,9 +21,12 @@ use super::fs::resolve_user_path;
 use super::user::{user_cstr, user_slice_mut, user_slice_mut_for, user_string_array};
 use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS, MAX_EXEC_ENVP};
 
-mod exec;
+pub(crate) mod exec;
 mod exec_format;
+mod priority;
 mod rlimit;
+
+use priority::{nice_for_pid, set_nice_for_pid};
 #[cfg(test)]
 pub(super) use rlimit::{RLIMIT_NOFILE, RLIMIT_STACK, rlimit_for, store_limit_of_pid};
 pub(super) use rlimit::{limit_of_pid, sys_getrlimit, sys_prlimit64};
@@ -185,8 +188,8 @@ fn priority_permission(
 /// permission rules are enforced per target: the caller's effective UID must
 /// match the target's real or effective UID unless it has `CAP_SYS_NICE`, and
 /// lowering the nice value (raising priority) also requires `CAP_SYS_NICE`.
-/// The stored value is a bounded per-PID side table; scheduler weights still
-/// use nice 0 until the scheduler consumes it.
+/// The stored value is a bounded per-PID neutral priority side table; the
+/// Linux CFS weight hook is installed from the process hook setup.
 pub(super) fn sys_setpriority(which: u64, who: u64, prio: u64) -> i64 {
     if which > PRIO_USER {
         return Errno::EINVAL.as_i64();
@@ -385,6 +388,7 @@ fn after_exec_credentials(
 /// the neutral exec service.
 pub(super) fn install_exec_format_hook() {
     exec::install_hooks();
+    crate::dispatch::fs::mount::install_hooks();
 }
 
 /// `execve(path, argv, envp)`: replace the current image from the initramfs.
@@ -510,7 +514,12 @@ pub(super) fn waitid_siginfo(event: Option<WaitEvent>) -> [u8; WAITID_SIGINFO_SI
         put_i32(&mut bytes, 8, wait_event_code(event.kind));
         put_i32(&mut bytes, 16, event.pid as i32);
         put_i32(&mut bytes, 20, 0);
-        put_i32(&mut bytes, 24, event.status);
+        let status = match event.kind {
+            WaitEventKind::Exited => event.status & 0xff,
+            WaitEventKind::Killed | WaitEventKind::Dumped => event.status & 0x7f,
+            WaitEventKind::Stopped | WaitEventKind::Continued => event.status,
+        };
+        put_i32(&mut bytes, 24, status);
     }
     bytes
 }
@@ -964,5 +973,64 @@ mod priority_tests {
         assert_eq!(nice_for_pid(41), 0);
         assert_eq!(dispatch(153, 0, 0, 0, 0, 0, 0), 0);
         reset_priorities();
+    }
+}
+
+#[cfg(test)]
+mod wait_status_tests {
+    use super::*;
+
+    #[test]
+    fn wire_wait_status_truncates_codes_and_signals() {
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Exited { code: 0x1ff }),
+            0xff << 8
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Exited { code: -1 }),
+            0xff << 8
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Signaled {
+                signal: 0x1ff,
+                core: false,
+            }),
+            0x7f
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Signaled {
+                signal: 0x1ff,
+                core: true,
+            }),
+            0xff
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Stopped { signal: 0x1ff }),
+            (0xff << 8) | 0x7f
+        );
+    }
+
+    #[test]
+    fn waitid_siginfo_truncates_codes_and_signals_per_event_kind() {
+        let exited = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Exited,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(exited[24..28].try_into().unwrap()), 0xff);
+
+        let killed = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Killed,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(killed[24..28].try_into().unwrap()), 0x7f);
+
+        let dumped = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Dumped,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(dumped[24..28].try_into().unwrap()), 0x7f);
     }
 }

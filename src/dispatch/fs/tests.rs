@@ -27,6 +27,7 @@ const PATHS: [&str; 11] = [
 ];
 
 fn setup() {
+    crate::dispatch::install_kernel_hooks();
     crate::kernel_services::vfs::init().unwrap();
     crate::kernel_services::vfs::fd_close_all(0);
     test_support::clear();
@@ -456,5 +457,109 @@ fn fchmodat2_nofollow_rejects_symlinks_and_updates_regular_entries() {
     );
     let _ = crate::kernel_services::vfs::unlink(file);
     let _ = crate::kernel_services::vfs::unlink(link);
+    cleanup();
+}
+
+#[test]
+fn linux_hooks_install_default_umask_and_socket_mode() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    assert_eq!(crate::kernel_services::process::default_umask(), 0o022);
+    assert_eq!(crate::kernel_services::process::current_umask(), 0o022);
+    assert_eq!(
+        crate::kernel_services::vfs::socket_node_mode(),
+        Mode::new(crate::kernel_services::fs::vfs::S_IFSOCK | 0o755)
+    );
+    cleanup();
+}
+
+#[test]
+fn linux_mount_and_mknod_policy_follows_credentials() {
+    use crate::kernel_services::fs::vfs::S_IFCHR;
+    use crate::kernel_services::process::{CapabilitySets, Credentials};
+    use crate::kernel_services::vfs::permissions;
+
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let mut creds = Credentials::root();
+    creds.uid = 1000;
+    creds.euid = 1000;
+    creds.suid = 1000;
+    creds.fsuid = 1000;
+    creds.caps = CapabilitySets::empty();
+    test_support::set_credentials(0, creds);
+    assert_eq!(
+        permissions::require_mount_authorization(),
+        Err(kernel_core::KernelError::NotPermitted)
+    );
+    assert_eq!(
+        permissions::check_mknod_mode(S_IFCHR | 0o600),
+        Err(kernel_core::KernelError::NotPermitted)
+    );
+    assert_eq!(
+        crate::kernel_services::vfs::mount_with_data("/tmp", "tmpfs", Some("tmpfs"), 0, ""),
+        Err(kernel_core::KernelError::NotPermitted)
+    );
+
+    creds.caps.raise_effective(abi_linux::caps::CAP_SYS_ADMIN);
+    creds.caps.raise_permitted(abi_linux::caps::CAP_SYS_ADMIN);
+    creds.caps.raise_effective(abi_linux::caps::CAP_MKNOD);
+    creds.caps.raise_permitted(abi_linux::caps::CAP_MKNOD);
+    test_support::set_credentials(0, creds);
+    assert_eq!(permissions::require_mount_authorization(), Ok(()));
+    assert_eq!(permissions::check_mknod_mode(S_IFCHR | 0o600), Ok(()));
+    cleanup();
+}
+
+#[test]
+fn fallocate_rejects_unknown_modes_and_accepts_keep_size() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let path = "/tmp/umask-fallocate";
+    let _ = crate::kernel_services::vfs::unlink(path);
+    let fd = crate::kernel_services::vfs::open(
+        path,
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::dispatch::dispatch(nr::FALLOCATE, fd, 0, 0, 16, 0, 0),
+        0
+    );
+    assert_eq!(crate::kernel_services::vfs::stat_fd(fd).unwrap().size, 16);
+    assert_eq!(
+        crate::dispatch::dispatch(nr::FALLOCATE, fd, 0x1, 32, 8, 0, 0),
+        0
+    );
+    assert_eq!(crate::kernel_services::vfs::stat_fd(fd).unwrap().size, 16);
+    assert_eq!(
+        crate::dispatch::dispatch(nr::FALLOCATE, fd, 0x2, 0, 8, 0, 0),
+        Errno::EOPNOTSUPP.as_i64()
+    );
+    crate::kernel_services::vfs::close(fd).unwrap();
+    let _ = crate::kernel_services::vfs::unlink(path);
+    cleanup();
+}
+
+#[test]
+fn seal_codec_hook_roundtrips_through_memfd_descriptor() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let fd = crate::kernel_services::fd::fd_memfd_alloc(0, false, true).unwrap();
+    crate::kernel_services::fd::fd_add_seals(0, fd, 0x0f).unwrap();
+    assert_eq!(
+        crate::kernel_services::fd::fd_get_seals(0, fd).unwrap(),
+        0x0f
+    );
+    assert_eq!(
+        crate::kernel_services::fd::fd_add_seals(0, fd, 0x80),
+        Err(kernel_core::KernelError::InvalidArgument)
+    );
+    crate::kernel_services::fd::fd_close(0, fd).unwrap();
     cleanup();
 }

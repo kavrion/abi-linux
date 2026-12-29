@@ -4,10 +4,16 @@
 
 use alloc::vec::Vec;
 
-use crate::kernel_services::net_api::netlink::route::{RouteEntry, RouteIp, RouteNeighbor};
+use crate::kernel_services::net_api::netlink::route::{
+    IpFamily, RouteEntry, RouteIp, RouteNeighbor,
+};
 use kernel_core::{KernelError, KernelResult};
 
 use super::super::wire::NlMsgFlags;
+use super::linux::{
+    family_to_wire, kind_to_wire, neighbor_state_to_wire, protocol_to_wire, route_flags_to_wire,
+    scope_to_wire, table_to_wire,
+};
 use super::wire::{attr_payload, parse_attrs, push_attr, push_message};
 use crate::dispatch::net::netlink_uapi::{
     NDA_CACHEINFO, NDA_CACHEINFO_LEN, NDA_DST, NDA_LLADDR, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY,
@@ -126,7 +132,7 @@ pub(crate) fn attr_u32(bytes: &[u8]) -> KernelResult<u32> {
 }
 
 /// Decode an address attribute for `family`.
-pub(crate) fn attr_ip(family: u8, bytes: &[u8]) -> KernelResult<RouteIp> {
+pub(crate) fn attr_ip(family: IpFamily, bytes: &[u8]) -> KernelResult<RouteIp> {
     RouteIp::from_bytes(family, bytes)
 }
 
@@ -156,16 +162,17 @@ pub(crate) fn push_route_message(
     route: &RouteEntry,
 ) {
     let mut payload = Vec::new();
+    let table = table_to_wire(route.table);
     let rtm = RtMsg {
-        family: route.family,
+        family: family_to_wire(route.family),
         dst_len: route.prefix_len,
         src_len: 0,
         tos: route.tos,
-        table: u8::try_from(route.table).unwrap_or(RT_TABLE_MAIN as u8),
-        protocol: route.protocol,
-        scope: route.scope,
-        route_type: route.route_type,
-        flags: route.flags,
+        table: u8::try_from(table).unwrap_or(RT_TABLE_MAIN as u8),
+        protocol: protocol_to_wire(route.protocol),
+        scope: scope_to_wire(route.scope),
+        route_type: kind_to_wire(route.route_type),
+        flags: route_flags_to_wire(route.flags),
     };
     payload.extend_from_slice(&rtm.to_bytes());
     if !route.destination.is_unspecified() {
@@ -183,7 +190,7 @@ pub(crate) fn push_route_message(
     if let Some(prefsrc) = route.prefsrc {
         push_ip_attr(&mut payload, RTA_PREFSRC, prefsrc);
     }
-    push_u32_attr(&mut payload, RTA_TABLE, route.table);
+    push_u32_attr(&mut payload, RTA_TABLE, table);
     push_message(out, msg_type, flags, seq, pid, &payload);
 }
 
@@ -198,13 +205,13 @@ pub(crate) fn push_neighbor_message(
 ) {
     let mut payload = Vec::new();
     let ndm = NdMsg {
-        family: neighbor.family,
+        family: family_to_wire(neighbor.family),
         pad1: 0,
         pad2: 0,
         index: neighbor.ifindex,
-        state: neighbor.state,
+        state: neighbor_state_to_wire(neighbor.state),
         flags: neighbor.flags,
-        route_type: neighbor.route_type,
+        route_type: kind_to_wire(neighbor.route_type),
     };
     payload.extend_from_slice(&ndm.to_bytes());
     push_ip_attr(&mut payload, NDA_DST, neighbor.destination);

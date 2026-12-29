@@ -6,16 +6,26 @@
 //! `AT_*` auxiliary vector profile for the initial stack.
 
 mod auxv;
-mod linux_elf;
+pub(crate) mod linux_elf;
 #[cfg(test)]
 mod tests;
 
 use crate::kernel_services::exec;
+use crate::kernel_services::process::{VmaKind, set_exec_map_policy};
+
+/// Linux mapping policy: anonymous private mappings may request W+X for
+/// libffi/ctypes/JITs while shared, file and device mappings stay W^X.
+fn linux_write_execute_policy(kind: VmaKind, shared: bool) -> bool {
+    kind == VmaKind::Anon && !shared
+}
 
 /// Install every Linux exec-format hook into `kernel-services`.
 pub(super) fn install_hooks() {
     exec::set_script_invocation_hook(super::exec_format::linux_script_invocation);
     exec::set_image_format_hook(linux_elf::FORMAT);
     exec::set_auxv_profile_hook(auxv::profile);
+    set_exec_map_policy(linux_write_execute_policy);
+    super::priority::install_hooks();
+    crate::kernel_services::process::set_default_umask(0o022);
     crate::security_uapi::install_hooks();
 }

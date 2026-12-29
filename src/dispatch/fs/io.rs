@@ -540,4 +540,56 @@ mod tests {
             assert!(classic > DIRENT_HEADER + name_len);
         }
     }
+
+    #[test]
+    fn dirent_type_values_match_linux_dirent_layout() {
+        use crate::kernel_services::fs::vfs::FileType;
+        assert_eq!(dirent_type(FileType::Dir), 4);
+        assert_eq!(dirent_type(FileType::File), 8);
+        assert_eq!(dirent_type(FileType::Symlink), 10);
+        assert_eq!(dirent_type(FileType::CharDevice), 2);
+        assert_eq!(dirent_type(FileType::BlockDevice), 6);
+        assert_eq!(dirent_type(FileType::Fifo), 1);
+        assert_eq!(dirent_type(FileType::Socket), 12);
+        assert_eq!(dirent_type(FileType::Unknown), 0);
+    }
+
+    #[test]
+    fn getdents_cached_handles_short_buffers_cursor_and_classic_layout() {
+        use crate::kernel_services::vfs::{lseek, open};
+        use abi_linux::flags::OpenFlags;
+        use abi_linux::types::{Mode, seek};
+        use kernel_core::KernelError;
+
+        let _vfs = crate::kernel_services::vfs::TEST_LOCK.lock();
+        crate::dispatch::install_kernel_hooks();
+        crate::kernel_services::vfs::init().unwrap();
+        crate::kernel_services::vfs::fd_init(0).unwrap();
+        let fd = open(
+            "/",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            Mode::new(0o755),
+        )
+        .unwrap();
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            getdents_cached(0, fd, &mut tiny, false),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+
+        let mut partial = [0u8; 32];
+        assert_eq!(getdents_cached(0, fd, &mut partial, false).unwrap(), 24);
+        assert_eq!(partial[18], 4);
+        assert_eq!(&partial[19..20], b".");
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+        let mut full = [0u8; 1024];
+        assert!(getdents_cached(0, fd, &mut full, false).unwrap() > 24);
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+
+        let mut classic = [0u8; 32];
+        assert_eq!(getdents_cached(0, fd, &mut classic, true).unwrap(), 24);
+        assert_eq!(&classic[18..19], b".");
+        crate::kernel_services::vfs::close(fd).unwrap();
+    }
 }

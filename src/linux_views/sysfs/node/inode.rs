@@ -73,7 +73,7 @@ impl Inode for SysNode {
         else {
             return Err(KernelError::ReadOnlyFilesystem);
         };
-        let parsed = uevent::parse(data)?;
+        let parsed = super::super::uevent::parse(data)?;
         let devpath = format!("/devices/virtual/{}/{}", class.name(), device.name.as_str());
         let numbers = device.kind.numbers();
         let ifindex = match &device.kind {
@@ -90,7 +90,7 @@ impl Inode for SysNode {
             ifindex,
             uuid: parsed.uuid,
         };
-        uevent::emit(&event);
+        crate::kernel_services::fs::sysfs::uevent::emit(&event);
         Ok(data.len())
     }
 

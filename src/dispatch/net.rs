@@ -68,7 +68,8 @@ use abi_linux::Errno;
 use abi_linux::ErrnoExt;
 use abi_linux::caps::{CAP_NET_ADMIN, CAP_NET_RAW, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use abi_linux::structs::{Timespec, Timeval, Ucred};
-use kernel_core::KernelError;
+use kernel_core::mem::Frame;
+use kernel_core::{KernelError, KernelResult};
 
 use crate::kernel_services::net::ShutdownHow;
 use crate::kernel_services::net::rights::{deliver_rights, intake_rights};
@@ -76,6 +77,7 @@ use crate::kernel_services::net::{
     DeviceName, NetSocket, NetlinkSocket, SockOptions, SocketOption, SocketOptionKind,
     SocketOptionValue, TCP_MAX_BACKLOG, TimestampState,
 };
+use crate::kernel_services::process::PendingPeerAddress;
 
 use self::netlink_uapi::{
     KOBJECT_UEVENT_GROUPS, NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP,
@@ -94,6 +96,12 @@ mod netlink;
 pub(crate) mod netlink_uapi;
 mod sockopt_uapi;
 mod unix_addr;
+
+/// Install every Linux socket hook needed before the first socket syscall.
+pub(crate) fn install_hooks() {
+    netlink_uapi::install();
+    crate::kernel_services::process::set_pending_address_writer(pending_address_writer);
+}
 
 /// `AF_INET`.
 const AF_INET: u16 = 2;
@@ -366,6 +374,64 @@ fn prepare_sockaddr_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> Result
         return Err(Errno::EFAULT);
     }
     Ok(())
+}
+
+fn write_root_bytes(root: Frame, ptr: u64, bytes: &[u8]) -> KernelResult<()> {
+    let Some(buffer) = crate::kernel_services::user_mem::user_slice_mut_for(root, ptr, bytes.len())
+    else {
+        return Err(KernelError::Fault);
+    };
+    buffer.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn write_root_u32(root: Frame, ptr: u64, value: u32) -> KernelResult<()> {
+    write_root_bytes(root, ptr, &value.to_ne_bytes())
+}
+
+/// Serialize the peer address of a completed blocking accept/recvfrom.
+fn pending_address_writer(
+    root: Frame,
+    addr: u64,
+    addrlen_ptr: u64,
+    peer: PendingPeerAddress<'_>,
+) -> KernelResult<()> {
+    if addr == 0 {
+        return Ok(());
+    }
+    if addrlen_ptr == 0 {
+        return Err(KernelError::Fault);
+    }
+    match peer {
+        PendingPeerAddress::Unix(name) => {
+            let capacity = {
+                let Some(bytes) =
+                    crate::kernel_services::user_mem::user_slice_mut_for(root, addrlen_ptr, 4)
+                else {
+                    return Err(KernelError::Fault);
+                };
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(bytes);
+                u32::from_ne_bytes(raw) as usize
+            };
+            if capacity < 2 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let capacity = capacity.min(unix_addr::SOCKADDR_UN_LEN);
+            let (bytes, len) = unix_addr::encode_addr(name);
+            let written = len.min(capacity);
+            if written == 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            write_root_bytes(root, addr, &bytes[..written])?;
+            write_root_u32(root, addrlen_ptr, written as u32)
+        }
+        PendingPeerAddress::Inet(ip, port) => {
+            let bytes = encode_sockaddr(ip, port);
+            write_root_bytes(root, addr, &bytes)?;
+            write_root_u32(root, addrlen_ptr, SOCKADDR_IN_SIZE as u32)
+        }
+    }
 }
 
 /// Escribe el origen y la longitud (16) en los buffers de usuario.
@@ -787,8 +853,7 @@ fn listen_backlog(backlog: u64) -> usize {
 /// `NETLINK_KOBJECT_UEVENT` (15); other protocols are `EPROTONOSUPPORT` and
 /// other types `ESOCKTNOSUPPORT`.
 pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
-    netlink_uapi::install();
-    unix_addr::install_encoder();
+    install_hooks();
     let sock_type = kind & SOCK_TYPE_MASK;
     let cloexec = kind & SOCK_CLOEXEC != 0;
     let nonblock = kind & SOCK_NONBLOCK != 0;

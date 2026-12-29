@@ -308,6 +308,12 @@ fn sys_mount_and_umount_decode_linux_flags_into_neutral_requests() {
     assert!(mount.flags().contains(MountFlags::NOSUID));
     assert!(mount.flags().contains(MountFlags::NODEV));
     assert!(mount.flags().contains(MountFlags::NOEXEC));
+    assert_eq!(
+        crate::kernel_services::vfs::stat_path(target_path)
+            .expect("mounted tmpfs root")
+            .mode,
+        crate::kernel_services::fs::vfs::S_IFDIR | 0o1777
+    );
 
     // Invalid propagation combinations and unknown unmount bits report
     // EINVAL from the Linux flag decoder.
@@ -370,5 +376,43 @@ fn mount_setattr_propagation_mask_matches_linux() {
             validate_linux_propagation(invalid),
             Err(KernelError::InvalidArgument)
         );
+    }
+}
+
+#[test]
+fn linux_root_layout_installs_system_directories_and_applets() {
+    use crate::kernel_services::fs::Tmpfs;
+    use crate::kernel_services::fs::vfs::Vfs;
+
+    let tmpfs = Tmpfs::new();
+    let mut vfs = Vfs::new();
+    vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())
+        .unwrap();
+    linux_root_layout(&mut vfs).unwrap();
+    for directory in ["/proc", "/sys", "/sys/fs", "/sys/fs/cgroup"] {
+        let inode = vfs.resolve(directory).unwrap();
+        assert!(inode.file_type().is_dir(), "{directory}");
+    }
+    for applet in ["/bin/sh", "/bin/busybox", "/bin/echo"] {
+        let inode = vfs.resolve(applet).unwrap();
+        assert_eq!(inode.mode().get() & 0o170000, 0o100000, "{applet}");
+        assert_ne!(inode.mode().get() & 0o111, 0, "{applet}");
+    }
+}
+
+#[test]
+fn linux_virtual_mount_hook_mounts_abi_filesystems() {
+    let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    crate::kernel_services::vfs::init().unwrap();
+    let _ = crate::kernel_services::vfs::umount("/mnt");
+    for fstype in ["proc", "sysfs", "devpts", "cgroup2"] {
+        crate::kernel_services::vfs::mount("/mnt", fstype, fstype, 0).unwrap();
+        let mount = crate::kernel_services::vfs::mount_table()
+            .into_iter()
+            .find(|mount| mount.target() == "/mnt")
+            .expect("mounted ABI virtual filesystem");
+        assert_eq!(mount.fs_name(), fstype);
+        crate::kernel_services::vfs::umount("/mnt").unwrap();
     }
 }

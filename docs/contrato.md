@@ -15,7 +15,7 @@ del frame de señal (`src/signal_frame.rs`), y contiene el dispatcher Linux
 El contrato sin features depende solo de `kavrion-abi` y no enlaza servicios
 del kernel (`seccomp::abi` es contrato siempre). La feature `kernel-adapter`
 (default del crate) activa `kernel-core` y `kernel-services` (con `pub use
-kernel_services`) y compila `dispatch/` (más de 130 archivos `.rs`),
+kernel_services`) y compila `dispatch/` (136 archivos `.rs`),
 `linux_entry.rs`, `signal_frame.rs`/`security_uapi/`/`linux_views/` y el motor
 seccomp; la feature `user-runtime` (también default) compila el runtime Linux
 opcional `user_runtime/`. Para consumidores
@@ -33,11 +33,11 @@ pendiente de firma del propietario) y `PKGBUILD` de `kavrion-abi-linux`.
 | Módulo | Qué define |
 |---|---|
 | `lib` | Declara módulos, aplica `no_std` y `forbid(unsafe_code)` fuera de tests (salvo los wrappers asm del runtime Linux en bare-metal con `user-runtime`), gatea `dispatch`/`linux_entry`/`signal_frame`/seccomp con `kernel-adapter` y `user_runtime` con `user-runtime`, hace `pub use kernel_services` con `kernel-adapter` y reexporta `ErrnoExt`, `Errno`, `Result`, `LinuxPersonality`, `LinuxSyscallHandler`, `CloneArgs`, `Gid`, `Ino`, `Mode`, `Off`, `Pid`, `Size`, `SyscallResult` y `Uid`. |
-| `linux_entry` (feature `kernel-adapter`) | Instala en `kernel-core` el `SyscallEntryLayout` Linux (`rax`/`rdi,rsi,rdx,r10,r8,r9`/`rax`, `FMASK=0x257fd5`), el hook `int 0x80` con argumentos `rbx`/`rcx`/`rdx`/`rsi`/`rdi`/`rbp` y la política W^X `AllowUser`. | `LINUX_FMASK`, `LINUX_ENTRY_LAYOUT`, `install`, `uninstall`, `dispatch_int80`. |
+| `linux_entry` (feature `kernel-adapter`) | Instala en `kernel-core` el `SyscallEntryLayout` Linux (`rax`/`rdi,rsi,rdx,r10,r8,r9`/`rax`, `FMASK=0x257fd5`), el hook `int 0x80` con argumentos `rbx`/`rcx`/`rdx`/`rsi`/`rdi`/`rbp` y la política W^X `AllowUser`, única instalación de esa política en el workspace (el default de core es `Strict`). | `LINUX_FMASK`, `LINUX_ENTRY_LAYOUT`, `install`, `uninstall`, `dispatch_int80`. |
 | `user_runtime` (feature `user-runtime`) | Runtime Linux opcional movido de `kernel-user`: wrappers `syscall` Linux, E/S de consola y plan de init Linux. | `rt::*`, `io::*`, `init::*`. |
-| `dispatch` (feature `kernel-adapter`) | Antiguo `kernel/src/syscall/`: handlers de syscalls Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, etc.) y toda la uAPI Linux extraída: red/netlink (`net/{sockopt_uapi,cmsg,unix_addr,netlink_uapi,netlink/**}` y `linux_errno`), input/DRM (`io/{input,drm}`), proceso/exec/rlimit (`process/{rlimit,exec/{linux_elf,auxv}}`, `exec_format`), montajes (`fs/{mount,mount_api}`), consola/termios/ioctls (`io/console`), poll/select (`poll`, `select` con límite 1024 y rutas especiales), SysV IPC (`sysvipc/`), klog y time. Incluye `dispatch/user.rs` como wrapper `Errno` de `kernel_services::user_mem`, adaptadores finos que devuelven `-errno`, `install_result_encoder()` y `install_kernel_hooks()` (result encoder, hooks de política seccomp, exec-formato, `security_uapi`, `waitid`/`wait4`, signal-wait, signalfd, inotify, poll/select, SysV IPC y signal-frame). |
+| `dispatch` (feature `kernel-adapter`) | Antiguo `kernel/src/syscall/`: handlers de syscalls Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, etc.) y toda la uAPI/política Linux extraída: red/netlink (`net/{sockopt_uapi,cmsg,unix_addr,netlink_uapi,netlink/**}`, mapeo rtnetlink en `net/netlink/route/linux.rs`, codecs de ruta en `net/netlink/route/{wire,route_wire}.rs` y `pending_address_writer` en `net.rs`), input/DRM/device policy (`io/{input,input/{uapi,hid,firmware},drm/{uapi,ioctl_numbers,convert,gem,kms,props,atomic,syncobj,wire,user,master},console}`, `io::install_device_policy()` con nodos input 13/64, firmware y DRM 226/0/128 más hooks de lifecycle/VT, y `BLK*` con `fd_block_device` en `io.rs`), proceso/exec/rlimit/credenciales (`process/{priority,rlimit,exec/{linux_elf,auxv},...}`, `exec_format`, `process.rs` con máscaras de wait status, `cred.rs` con `CredentialTransitions`), montajes/FS (`fs/{mount,mount_api,fd_seals,meta,mutate,io}`, `mount_api.rs`, `namespace.rs` con mapeo `NamespaceKind`; hooks de layout raíz Linux, montajes virtuales proc/sysfs/devpts/cgroup2, cleanup cgroup, autorizaciones mount/mknod/capability, modo de nodo socket, `FsContextHook`, inyección tmpfs `mode=1777`, codec `F_SEAL_*`, device numbers `encode_linux_dev`/`device_number`), `misc.rs` (`EFD_*`/`EventfdFlags`), consola/termios/ioctls (`io/console.rs`), poll/select (`poll`, `select` con límite 1024 y rutas especiales), SysV IPC (`sysvipc/`), klog y time. Incluye `dispatch/user.rs` como wrapper `Errno` de `kernel_services::user_mem`, adaptadores que devuelven `-errno`, `install_result_encoder()` y `install_kernel_hooks()` (result encoder, hooks de red, `io::install_device_policy()`, hooks de política seccomp `reset`/`inherit`, exec-formato con montajes/prioridad CFS/umask `0o022`, `security_uapi`, `waitid`/`wait4`, signal-wait, signalfd, inotify, poll/select, SysV IPC y signal-frame). |
 | `security_uapi` (feature `kernel-adapter`) | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec con hooks `ExecPolicyHook`/`FilePrivilegeReader`/`PrivilegePolicy`. |
-| `linux_views` (feature `kernel-adapter`) | Vistas Linux completas (`proc/`, `sysfs/`, `cgroup2/`, `devfs/`, `devpts/`, `kmsg.rs`, `uapi.rs`) instaladas en los contenedores neutrales de `kernel-fs` con `install()`. |
+| `linux_views` (feature `kernel-adapter`) | Vistas Linux completas (`proc/`, `sysfs/`, `cgroup2/`, `devfs/`, `devpts/`, `kmsg.rs`, `uapi.rs`) instaladas en los contenedores neutrales de `kernel-fs` con `install()`; incluye el parser Linux de `uevent` en `sysfs/uevent.rs` y usa `device_number` neutral vía `encode_rdev` en `devpts`. |
 | `caps` | `CAP_LAST_CAP=40`, `CAP_*` (0..=40), `LINUX_CAPABILITY_VERSION_1/2/3`, `capability_data_entries`, `CapUserHeader` (8 bytes) y `CapUserData` (12 bytes). |
 | `convert` | `From<KvError> for Errno`, `From<Errno> for KvError`, trait `ErrnoExt { as_errno }` y función `result(KvResult<T>)`. Es el único puente auditado de errores. |
 | `errno` | `Errno` (`repr(i32)` con valores Linux x86_64), `as_i32`, `as_i64`, `from_i32` y `Result<T>`. |
@@ -82,10 +82,16 @@ pendiente de firma del propietario) y `PKGBUILD` de `kavrion-abi-linux`.
   hooks neutrales.
 - `LinuxPersonality` implementa `AbiPersonality` y se registra en la
   composición del kernel; no llama directamente a otra personalidad.
-- `dispatch/` es un adaptador fino: el estado de procesos, descriptores, VFS,
-  red, consola, timers, poll/select, SysV IPC y límites/prioridades/prctl vive
-  en `kernel-services`; aquí solo se valida ABI, se traducen errores y se
-  conservan completions propias (`nanosleep`, `timerfd`, `settimeofday`).
+- `dispatch/` es un adaptador Linux: el estado neutral de procesos,
+  descriptores, VFS, red, consola, timers, poll/select, SysV IPC y
+  límites/prioridades/prctl vive en `kernel-services`; aquí se valida ABI, se
+  traducen errores y se concentran las políticas/codecs Linux (prioridad CFS y
+  `nice`, parseo ELF64, transiciones de credenciales y wait status, umask
+  `0o022` y W+X de exec, `F_SEAL_*`, layout/montajes/autorización/fscontext y
+  tmpfs `mode=1777`, device numbers Linux, DRM master/auth/VT y nodos, input
+  uAPI, mapeo rtnetlink, parser `uevent`, eventfd, namespaces, `BLK*` y
+  `pending_address_writer`) y las completions propias (`nanosleep`, `timerfd`,
+  `settimeofday`).
 
 ## Referencias canónicas
 

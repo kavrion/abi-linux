@@ -14,6 +14,7 @@ use crate::kernel_services::drm::props::{
 };
 
 use super::super::dispatch_with;
+use super::super::install_hooks;
 use super::support::*;
 use crate::kernel_services::drm::file::DrmFile;
 
@@ -293,6 +294,7 @@ fn atomic_activates_flips_and_disables_with_events() {
 
 #[test]
 fn atomic_rejects_foreign_framebuffers_and_oversized_requests() {
+    install_hooks();
     let backend = Arc::new(DrmBackend::new());
     let first = DrmFile::new(backend.clone());
     let second = DrmFile::new(backend);

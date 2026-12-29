@@ -388,3 +388,51 @@ fn install_hooks_registers_the_linux_exec_contracts() {
     super::install_hooks();
     assert!(crate::kernel_services::exec::exec_hooks_registered());
 }
+
+#[test]
+fn linux_exec_map_policy_allows_only_anonymous_private_wx() {
+    use crate::kernel_services::process::{Vma, VmaTable, allows_write_execute};
+    use kernel_core::sync::SpinLock;
+    static POLICY_LOCK: SpinLock<()> = SpinLock::new(());
+
+    let _guard = POLICY_LOCK.lock();
+    super::install_hooks();
+    let mut table = VmaTable::new();
+    let anon = Vma::anon(0x1000, 0x2000, 1);
+    let file = Vma::file(0x3000, 0x4000, 1, (7, 42), 0x3000);
+    let shared_anon = Vma::anon(0x5000, 0x6000, 1).with_shared(true);
+    assert_eq!(table.insert(anon), Ok(()));
+    assert_eq!(table.insert(file), Ok(()));
+    assert_eq!(table.insert(shared_anon), Ok(()));
+    assert!(allows_write_execute(&anon));
+    assert!(!allows_write_execute(&file));
+    assert!(!allows_write_execute(&shared_anon));
+    assert_eq!(table.protect_range(0x1000, 0x2000, 7), Ok(()));
+    assert_eq!(
+        table.protect_range(0x3000, 0x4000, 7),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        table.protect_range(0x5000, 0x6000, 7),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(table.get(0), Some(Vma::anon(0x1000, 0x2000, 7)));
+    super::install_hooks();
+}
+
+#[test]
+fn image_info_from_elf_builds_a_neutral_plan() {
+    let image = build_image(
+        ET_DYN,
+        0x2000,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, 0x2000, 0x100)],
+        0x1000,
+    );
+    let header = crate::kernel_services::libs::elf::Elf64Header::parse(&image).expect("header");
+    let info = linux_elf::image_info_from_elf(&header, &image).expect("image info");
+    assert_eq!(info.entry, 0x2000);
+    assert_eq!(info.segments.len(), 1);
+    assert!(info.segments[0].permissions.execute);
+    let plan = crate::kernel_services::dynamic::plan_main_image(&info).expect("plan");
+    assert_eq!(plan.entry, kernel_core::arch::USER_BASE);
+}

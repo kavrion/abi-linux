@@ -317,3 +317,45 @@ fn new_mount_api_probes_report_honest_errors() {
         Errno::EINVAL.as_i64()
     );
 }
+
+#[test]
+fn linux_fs_context_hook_realizes_proc_and_sysfs_contexts() {
+    let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    setup();
+    let proc_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "proc", false).unwrap();
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(
+            SLOT,
+            proc_fd,
+            FsConfigCommand::SetString {
+                key: "hidepid",
+                value: "invisible",
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(
+            SLOT,
+            proc_fd,
+            FsConfigCommand::SetString {
+                key: "hidepid",
+                value: "bogus",
+            }
+        ),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(SLOT, proc_fd, FsConfigCommand::Create),
+        Ok(())
+    );
+    let sysfs_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "sysfs", false).unwrap();
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(SLOT, sysfs_fd, FsConfigCommand::Create),
+        Ok(())
+    );
+    crate::kernel_services::fd::fd_close(SLOT, proc_fd).unwrap();
+    crate::kernel_services::fd::fd_close(SLOT, sysfs_fd).unwrap();
+    cleanup();
+}

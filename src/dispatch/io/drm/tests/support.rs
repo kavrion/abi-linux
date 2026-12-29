@@ -13,7 +13,7 @@ use crate::kernel_services::drm::backend::DrmBackend;
 use crate::kernel_services::drm::file::DrmFile;
 pub use crate::kernel_services::gfx_api::drm::{
     ClientCapability, DRIVER_NAME, KmsMode, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID,
-    MOCK_ENCODER_ID, MOCK_MAGIC, SetCrtcRequest,
+    MOCK_ENCODER_ID, SetCrtcRequest,
 };
 use kernel_core::{KernelError, KernelResult};
 

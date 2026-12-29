@@ -26,16 +26,12 @@ mod drm_connectors;
 mod input;
 mod net;
 mod node;
+mod uevent;
 mod vt;
 
+pub(crate) use self::uevent::action_name;
 #[cfg(test)]
-mod uevent {
-    pub(super) use super::TEST_LOCK;
-    pub use crate::kernel_services::fs::sysfs::uevent::{Uevent, UeventAction};
-}
-
-#[cfg(test)]
-use crate::kernel_services::fs::sysfs::uevent::parse;
+use self::uevent::{ALL_ACTIONS, parse, parse_action};
 
 #[cfg(test)]
 pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

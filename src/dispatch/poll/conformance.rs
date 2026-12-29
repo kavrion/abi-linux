@@ -38,6 +38,7 @@ fn linux_special_paths_accept_epoll_registration_without_false_readiness() {
     install_hooks();
     crate::kernel_services::vfs::init().unwrap();
     let _ = crate::kernel_services::vfs::umount("/proc");
+    let _ = crate::kernel_services::vfs::mkdir("/proc", Mode::new(0o755));
     crate::kernel_services::vfs::mount("/proc", "tmpfs", "tmpfs", 0).unwrap();
     crate::kernel_services::vfs::mkdir("/proc/sys", Mode::new(0o755)).unwrap();
     crate::kernel_services::vfs::mkdir("/proc/sys/kernel", Mode::new(0o755)).unwrap();
@@ -92,6 +93,7 @@ fn linux_mountinfo_reports_one_edge_per_mount_change() {
     install_hooks();
     crate::kernel_services::vfs::init().unwrap();
     let _ = crate::kernel_services::vfs::umount("/proc");
+    let _ = crate::kernel_services::vfs::mkdir("/proc", Mode::new(0o755));
     crate::kernel_services::vfs::mount("/proc", "tmpfs", "tmpfs", 0).unwrap();
     crate::kernel_services::vfs::mkdir("/proc/self", Mode::new(0o755)).unwrap();
     let fixture = crate::kernel_services::vfs::open(
@@ -147,6 +149,7 @@ fn linux_nested_epoll_peek_does_not_consume_mountinfo_edge() {
     install_hooks();
     crate::kernel_services::vfs::init().unwrap();
     let _ = crate::kernel_services::vfs::umount("/proc");
+    let _ = crate::kernel_services::vfs::mkdir("/proc", Mode::new(0o755));
     crate::kernel_services::vfs::mount("/proc", "tmpfs", "tmpfs", 0).unwrap();
     crate::kernel_services::vfs::mkdir("/proc/self", Mode::new(0o755)).unwrap();
     let fixture = crate::kernel_services::vfs::open(

@@ -803,6 +803,15 @@ fn real_input_file_uses_hooks_codec_and_clock() {
 }
 
 #[test]
+fn device_policy_installs_linux_input_node_numbers() {
+    install_hooks();
+    let numbers = crate::kernel_services::input::node_numbers();
+    assert_eq!(numbers.major, 13);
+    assert_eq!(numbers.minor_base, 64);
+    assert_eq!(crate::kernel_services::input::node_numbers_for(3), (13, 67));
+}
+
+#[test]
 fn ioctl_hook_is_installed_and_routes_unknown_requests() {
     let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
     install_hooks();

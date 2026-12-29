@@ -8,13 +8,21 @@
 
 use abi_linux::Errno;
 use abi_linux::ErrnoExt;
+use abi_linux::types::Mode;
+use alloc::format;
 use alloc::string::String;
 
+use kernel_core::sync::SpinLock;
+use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
+use crate::kernel_services::fd::{FsContextHook, FsContextOption, FsContextSupport};
 use crate::kernel_services::fs::mount::{MountFlags, MountPropagation};
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
-use crate::kernel_services::vfs::{MountRequest, UmountRequest};
+use crate::kernel_services::fs::vfs::FileSystem;
+use crate::kernel_services::fs::vfs::{S_IFBLK, S_IFCHR, S_IFMT, S_IFSOCK, Vfs};
+use crate::kernel_services::fs::{Cgroup2Fs, DevPtsFs, ProcFs, SysFs};
+use crate::kernel_services::vfs::{self, MountRequest, UmountRequest, permissions};
 
 use super::super::user::user_cstr;
 use super::path::{resolve_user_path, resolve_user_path_nofollow};
@@ -270,6 +278,19 @@ pub(crate) fn sys_mount(
         Err(error) => return error.as_errno().as_i64(),
     };
     let mount_flags = mount_flags_from_linux(flags);
+    let data = if fstype.as_deref() == Some("tmpfs")
+        && !data
+            .split(',')
+            .any(|token| token.trim_start().starts_with("mode="))
+    {
+        if data.is_empty() {
+            String::from("mode=1777")
+        } else {
+            format!("mode=1777,{data}")
+        }
+    } else {
+        data
+    };
     match crate::kernel_services::vfs::mount_with_request(
         &target,
         &source,
@@ -319,6 +340,270 @@ pub(crate) fn sys_umount2(target_ptr: u64, flags: u64) -> i64 {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
+}
+
+/// Visible target of the most recently mounted Linux cgroup v2 hierarchy.
+static CGROUP_MOUNT_TARGET: SpinLock<Option<String>> = SpinLock::new(None);
+
+fn linux_root_layout(vfs: &mut Vfs) -> KernelResult<()> {
+    if vfs.resolve("/bin").is_err() {
+        vfs.mkdir("/bin", Mode::new(0o755))?;
+    }
+    for directory in ["/sys", "/sys/fs", "/sys/fs/cgroup"] {
+        vfs.mkdir(directory, Mode::new(0o755))?;
+    }
+    vfs.mkdir("/proc", Mode::new(0o555))?;
+    const APPLETS: [&str; 36] = [
+        "busybox", "ls", "cat", "sh", "pwd", "true", "false", "mkdir", "rmdir", "rm", "mv", "cp",
+        "ln", "sleep", "mount", "umount", "ps", "kill", "grep", "sed", "wc", "head", "tail",
+        "sort", "uniq", "env", "id", "df", "du", "find", "tar", "chmod", "chown", "readlink",
+        "stat", "touch",
+    ];
+    for name in APPLETS {
+        create_bootstrap_file(vfs, &format!("/bin/{name}"), 0o755)?;
+    }
+    create_bootstrap_file(vfs, "/bin/echo", 0o755)?;
+    Ok(())
+}
+
+fn create_bootstrap_file(vfs: &mut Vfs, path: &str, mode: u32) -> KernelResult<()> {
+    let inode = vfs.create(path, Mode::new(mode))?;
+    let _ = inode.write(0, &[])?;
+    Ok(())
+}
+
+fn linux_virtual_mount(
+    target: &str,
+    source: &str,
+    fstype: &str,
+    mount_flags: MountFlags,
+    data: &str,
+) -> KernelResult<bool> {
+    match fstype {
+        "proc" => {
+            crate::kernel_services::proc_backend::install();
+            vfs::mount_filesystem(target, source, &ProcFs::new(), mount_flags, data)?;
+            Ok(true)
+        }
+        "sysfs" => {
+            vfs::mount_filesystem(target, source, &SysFs::new(), mount_flags, data)?;
+            Ok(true)
+        }
+        "devpts" => {
+            vfs::mount_filesystem(
+                target,
+                source,
+                &DevPtsFs::new(),
+                mount_flags | MountFlags::NOSUID | MountFlags::NOEXEC,
+                data,
+            )?;
+            Ok(true)
+        }
+        "cgroup2" => {
+            crate::kernel_services::fs::cgroup2::set_process_hooks(
+                crate::kernel_services::process::current_pid,
+                |pid| {
+                    pid == 1
+                        || crate::kernel_services::process::process_info(pid).is_some_and(|info| {
+                            !matches!(info.state, TaskState::Zombie | TaskState::Dead)
+                        })
+                },
+            );
+            let result = vfs::mount_filesystem(
+                target,
+                source,
+                &Cgroup2Fs::new(),
+                mount_flags | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+                data,
+            );
+            if result.is_ok() {
+                *CGROUP_MOUNT_TARGET.lock() = Some(String::from(target));
+                crate::kernel_services::fs::cgroup2::set_event_hook(cgroup_event_hook);
+                crate::kernel_services::fs::cgroup2::set_pid_cgroup_hook(
+                    crate::kernel_services::proc_backend::set_process_cgroup,
+                );
+            }
+            result.map(|()| true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn cgroup_event_hook(event: &crate::kernel_services::fs::cgroup2::CgroupEvent<'_>) {
+    if matches!(
+        event.kind,
+        crate::kernel_services::fs::cgroup2::CgroupEventKind::Removed
+    ) {
+        return;
+    }
+    if !crate::kernel_services::fd::has_active_watches() {
+        return;
+    }
+    let Some(base) = CGROUP_MOUNT_TARGET.lock().clone() else {
+        return;
+    };
+    let dir = if event.path == "/" || event.path.is_empty() {
+        base
+    } else {
+        format!("{base}{}", event.path)
+    };
+    let events_path = if dir == "/" {
+        String::from("/cgroup.events")
+    } else {
+        format!("{dir}/cgroup.events")
+    };
+    crate::kernel_services::vfs::queue_pending_notify_path(events_path);
+}
+
+fn linux_unmount_cleanup(target: &str, detach: bool) {
+    let Ok(target) = crate::kernel_services::fs::path::normalize(target) else {
+        return;
+    };
+    let mut slot = CGROUP_MOUNT_TARGET.lock();
+    let covered = match slot.as_deref() {
+        Some(current) => {
+            current == target
+                || (detach && crate::kernel_services::fs::mount::path_covers(&target, current))
+        }
+        None => false,
+    };
+    if covered {
+        *slot = None;
+        crate::kernel_services::fs::cgroup2::clear_pid_cgroup_hook();
+        crate::kernel_services::proc_backend::clear_process_cgroups();
+    }
+}
+
+fn linux_capability_gate(cap: u32) -> KernelResult<()> {
+    if crate::kernel_services::process::current_credentials_or_root().has_cap_effective(cap) {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
+
+fn linux_mount_authorization() -> KernelResult<()> {
+    linux_capability_gate(abi_linux::caps::CAP_SYS_ADMIN)
+}
+
+fn linux_mknod_authorization(mode: u32) -> KernelResult<()> {
+    let kind = mode & S_IFMT;
+    if kind == S_IFCHR || kind == S_IFBLK {
+        linux_capability_gate(abi_linux::caps::CAP_MKNOD)?;
+    }
+    Ok(())
+}
+
+fn linux_socket_node_mode() -> Mode {
+    Mode::new(S_IFSOCK | (0o777 & !crate::kernel_services::process::current_umask()))
+}
+
+fn linux_fs_context_support(fstype: &str) -> FsContextSupport {
+    match fstype {
+        "proc" | "sysfs" => FsContextSupport::Supported,
+        "ext4" | "ext3" | "ext2" | "vfat" | "fat" | "msdos" | "iso9660" | "iso" | "squashfs"
+        | "overlay" | "devtmpfs" | "devpts" | "cgroup2" => FsContextSupport::Unsupported,
+        _ => FsContextSupport::Unknown,
+    }
+}
+
+fn is_proc_option(key: &str) -> bool {
+    matches!(
+        key,
+        "hidepid"
+            | "gid"
+            | "subset"
+            | "source"
+            | "ro"
+            | "rw"
+            | "relatime"
+            | "noatime"
+            | "nodiratime"
+            | "strictatime"
+            | "lazytime"
+            | "nosuid"
+            | "suid"
+            | "nodev"
+            | "dev"
+            | "noexec"
+            | "exec"
+            | "nosymfollow"
+            | "sync"
+            | "dirsync"
+            | "silent"
+            | "loud"
+    )
+}
+
+fn validate_proc_value(key: &str, value: &str) -> KernelResult<()> {
+    match key {
+        "hidepid" => {
+            if matches!(value, "0" | "1" | "2" | "invisible" | "off") {
+                Ok(())
+            } else {
+                Err(KernelError::InvalidArgument)
+            }
+        }
+        "gid" => value
+            .parse::<u32>()
+            .map(|_| ())
+            .map_err(|_| KernelError::InvalidArgument),
+        "subset" => {
+            if value == "pid" {
+                Ok(())
+            } else {
+                Err(KernelError::InvalidArgument)
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn linux_fs_context_validate(_fstype: &str, option: FsContextOption<'_>) -> KernelResult<()> {
+    let key = match option {
+        FsContextOption::Flag(key) | FsContextOption::Binary(key) | FsContextOption::Fd(key) => key,
+        FsContextOption::String(key, value) | FsContextOption::Path(key, value) => {
+            if key.is_empty() || !is_proc_option(key) {
+                return Err(KernelError::InvalidArgument);
+            }
+            return validate_proc_value(key, value);
+        }
+    };
+    if key.is_empty() || !is_proc_option(key) {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn linux_fs_context_realize(
+    fstype: &str,
+) -> KernelResult<crate::kernel_services::fs::vfs::InodeRef> {
+    match fstype {
+        "proc" => {
+            crate::kernel_services::proc_backend::install();
+            ProcFs::new().mount("", MountFlags::empty())
+        }
+        "sysfs" => SysFs::new().mount("", MountFlags::empty()),
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+/// Install Linux root layout, virtual filesystems, mount policy and fs context
+/// hooks into the neutral kernel services.
+pub(crate) fn install_hooks() {
+    vfs::set_root_layout_hook(linux_root_layout);
+    vfs::set_virtual_mount_hook(linux_virtual_mount);
+    vfs::set_unmount_hook(linux_unmount_cleanup);
+    permissions::set_capability_gate_hook(linux_capability_gate);
+    permissions::set_mount_authorization_hook(linux_mount_authorization);
+    permissions::set_mknod_authorization_hook(linux_mknod_authorization);
+    vfs::set_socket_node_mode_hook(linux_socket_node_mode);
+    super::fd_seals::install_hooks();
+    crate::kernel_services::fd::set_fs_context_hook(FsContextHook {
+        support: linux_fs_context_support,
+        validate: linux_fs_context_validate,
+        realize: linux_fs_context_realize,
+    });
 }
 
 #[cfg(test)]

@@ -9,6 +9,9 @@ use super::*;
 use crate::kernel_services::drm::kernel_error;
 use support::*;
 
+#[allow(unused_imports)]
+use super::install_hooks;
+
 mod atomic;
 mod client;
 mod desktop;
@@ -101,6 +104,15 @@ fn wire_codecs_match_struct_sizes() {
         DrmModeGetLease,
         DrmModeRevokeLease,
     );
+}
+
+#[test]
+fn device_policy_installs_linux_node_numbers() {
+    install_hooks();
+    let numbers = crate::kernel_services::drm::node_numbers();
+    assert_eq!(numbers.card_major, 226);
+    assert_eq!(numbers.card_minor, 0);
+    assert_eq!(numbers.render_minor, 128);
 }
 
 #[test]

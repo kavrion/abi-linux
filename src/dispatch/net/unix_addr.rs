@@ -8,10 +8,9 @@
 
 use alloc::string::String;
 
-use crate::kernel_services::net_api::unix::{MAX_UNIX_PATH, UnixAddr};
+use crate::kernel_services::net_api::unix::UnixAddr;
 
 use abi_linux::Errno;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 /// `AF_UNIX` address family number.
 pub(super) const AF_UNIX: u16 = 1;
@@ -19,8 +18,6 @@ pub(super) const AF_UNIX: u16 = 1;
 pub(super) const UNIX_PATH_MAX: usize = 108;
 /// `sizeof(struct sockaddr_un)`: two-byte family plus `sun_path`.
 pub(super) const SOCKADDR_UN_LEN: usize = 2 + UNIX_PATH_MAX;
-/// The neutral service limit must match the Linux wire size configured here.
-const _: () = assert!(UNIX_PATH_MAX == MAX_UNIX_PATH);
 
 /// Decode a Linux `sockaddr_un` byte slice into a neutral [`UnixAddr`].
 pub(super) fn decode_addr(bytes: &[u8]) -> Result<UnixAddr, Errno> {
@@ -65,14 +62,5 @@ pub(super) fn encode_addr(addr: Option<&UnixAddr>) -> ([u8; SOCKADDR_UN_LEN], us
             bytes[3..3 + length].copy_from_slice(&name[..length]);
             (bytes, 3 + length)
         }
-    }
-}
-
-static ENCODER_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-/// Install the Linux `sockaddr_un` encoder in the neutral completion path.
-pub(super) fn install_encoder() {
-    if !ENCODER_INSTALLED.swap(true, Ordering::Relaxed) {
-        crate::kernel_services::net_api::unix::set_unix_addr_encoder(encode_addr);
     }
 }

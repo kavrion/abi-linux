@@ -351,8 +351,9 @@ mod tests {
         image[ph + 48..ph + 56].copy_from_slice(&(PAGE).to_le_bytes());
 
         let header = kernel_libs::elf::Elf64Header::parse(&image).expect("ELF header");
-        let plan =
-            crate::kernel_services::dynamic::plan_main(&header, &image).expect("high PIE plan");
+        let info = crate::dispatch::process::exec::linux_elf::image_info_from_elf(&header, &image)
+            .expect("ELF image info");
+        let plan = crate::kernel_services::dynamic::plan_main_image(&info).expect("high PIE plan");
         assert!(plan.high);
         assert_eq!(plan.bias, crate::kernel_services::user::USER_HIGH_MAIN_BASE);
         assert!(plan.entry >= crate::kernel_services::user::USER_HIGH_MAIN_BASE);

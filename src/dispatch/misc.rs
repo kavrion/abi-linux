@@ -8,7 +8,14 @@ use abi_linux::Errno;
 use abi_linux::caps::{CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_BOOT};
 use kernel_core::mem::PAGE_SIZE;
 
-use crate::kernel_services::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
+use crate::kernel_services::fd::{EventfdFlags, fd_eventfd};
+
+/// Linux `EFD_SEMAPHORE`.
+const EFD_SEMAPHORE: u64 = 0x0000_0001;
+/// Linux `EFD_NONBLOCK`.
+const EFD_NONBLOCK: u64 = 0x0000_0800;
+/// Linux `EFD_CLOEXEC`.
+const EFD_CLOEXEC: u64 = 0x0008_0000;
 use crate::kernel_services::process::{
     Credentials, PrivilegePolicy, current_credentials, process_snapshot, set_current_credentials,
 };
@@ -145,6 +152,11 @@ pub(super) fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
     let slot = crate::kernel_services::process::current_resource_slot()
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
+    let flags = EventfdFlags::new(
+        flags & EFD_SEMAPHORE != 0,
+        flags & EFD_NONBLOCK != 0,
+        flags & EFD_CLOEXEC != 0,
+    );
     match fd_eventfd(slot, initval, flags) {
         Ok(fd) => match i64::try_from(fd) {
             Ok(fd) => fd,
