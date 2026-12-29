@@ -1,0 +1,21 @@
+[package]
+name = "abi-linux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later OR LicenseRef-Kavrion-Commercial"
+description = "optional Linux userspace ABI personality and translator for Kavrion"
+
+[dependencies]
+kavrion-abi = { path = "../abi" }
+kernel-core = { path = "../core", optional = true }
+kernel-services = { path = "../services", optional = true }
+
+[features]
+default = ["kernel-adapter"]
+kernel-adapter = ["dep:kernel-core", "dep:kernel-services"]
+
+[dev-dependencies]
+kernel-boot = { path = "../boot" }
+kernel-libs = { path = "../libs" }
+kernel-services = { path = "../services", features = ["test-support"] }
