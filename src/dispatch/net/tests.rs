@@ -9,8 +9,8 @@ use crate::structs::SockaddrIn;
 use abi_linux::Errno;
 use abi_linux::syscall::nr;
 
+use super::sockopt_uapi::{SO_KEEPALIVE, SO_RCVTIMEO};
 use crate::dispatch::dispatch;
-use crate::kernel_services::net::{SO_KEEPALIVE, SO_RCVTIMEO};
 
 use super::*;
 
@@ -402,7 +402,7 @@ pub(super) mod scratch {
 fn setsockopt_and_getsockopt_roundtrip() {
     use abi_linux::structs::Timeval;
 
-    use crate::kernel_services::net::{
+    use super::sockopt_uapi::{
         IP_TOS, IPPROTO_IP, SO_DOMAIN, SO_ERROR, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF,
         SO_SNDTIMEO, TCP_NODELAY,
     };
@@ -511,7 +511,7 @@ fn setsockopt_and_getsockopt_roundtrip() {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
 #[test]
 fn new_socket_options_roundtrip_and_bind_device_validation() {
-    use crate::kernel_services::net::{
+    use super::sockopt_uapi::{
         IFNAMSIZ, SO_BINDTODEVICE, SO_PRIORITY, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
     };
 
@@ -579,23 +579,23 @@ fn new_socket_options_roundtrip_and_bind_device_validation() {
 /// surface.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod netlink {
+    use crate::dispatch::net::netlink_uapi::{self, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE};
     use crate::kernel_services::net_api::Ipv4Addr;
-    use crate::kernel_services::net_api::netlink::{self, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE};
     use abi_linux::Errno;
     use abi_linux::flags::OpenFlags;
     use abi_linux::syscall::nr;
     use kernel_core::KernelError;
 
     use crate::dispatch::dispatch;
+    use crate::dispatch::net::sockopt_uapi::{SO_DOMAIN, SO_PROTOCOL, SO_TYPE, SOL_SOCKET};
     use crate::dispatch::net::{
         AF_NETLINK, MSG_CTRUNC, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_CLOEXEC, SOCK_DGRAM,
         SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, encode_sockaddr,
     };
     use crate::kernel_services::fd::{
-        POLLIN, POLLOUT, fd_close, fd_close_all, fd_get_cloexec, fd_poll, fd_read, fd_status_flags,
+        Readiness, fd_close, fd_close_all, fd_get_cloexec, fd_poll, fd_read, fd_status_flags,
         fd_write,
     };
-    use crate::kernel_services::net::{SO_DOMAIN, SO_PROTOCOL, SO_TYPE, SOL_SOCKET};
 
     use super::scratch;
 
@@ -637,7 +637,7 @@ mod netlink {
     /// Encode a `sockaddr_nl` at `offset`; returns `(ptr, len)`.
     fn sockaddr_nl(offset: usize, pid: u32, groups: u32) -> (u64, u32) {
         let page = scratch::user_page();
-        let bytes = netlink::encode_sockaddr_nl(pid, groups);
+        let bytes = netlink_uapi::encode_sockaddr_nl(pid, groups);
         scratch::write_bytes(page + offset as u64, &bytes);
         (page + offset as u64, bytes.len() as u32)
     }
@@ -707,7 +707,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PASSCRED,
+                crate::dispatch::net::sockopt_uapi::SO_PASSCRED,
                 page + ADDRLEN as u64,
                 4,
                 0,
@@ -945,7 +945,7 @@ mod netlink {
         );
         assert_eq!(
             scratch::read_u32(page + MSG + 8),
-            u32::from(netlink::SOCKADDR_NL_LEN as u16),
+            u32::from(netlink_uapi::SOCKADDR_NL_LEN as u16),
             "kernel sockaddr_nl length"
         );
         assert_eq!(
@@ -956,7 +956,7 @@ mod netlink {
         assert_eq!(scratch::read_u32(page + NAME + 4), 0, "kernel port id");
         assert_eq!(
             scratch::read_u32(page + NAME + 8),
-            crate::kernel_services::net_api::netlink::KOBJECT_UEVENT_KERNEL_GROUP,
+            crate::dispatch::net::netlink_uapi::KOBJECT_UEVENT_KERNEL_GROUP,
             "kernel event source group"
         );
         let mut payload = [0u8; 32];
@@ -1306,8 +1306,11 @@ mod netlink {
         setup();
 
         let fd = new_netlink(NETLINK_KOBJECT_UEVENT, SOCK_RAW);
-        assert_eq!(fd_poll(0, fd, POLLIN), 0);
-        assert_eq!(fd_poll(0, fd, POLLIN | POLLOUT), POLLOUT);
+        assert_eq!(fd_poll(0, fd, Readiness::READABLE), Readiness::NONE);
+        assert_eq!(
+            fd_poll(0, fd, Readiness::READABLE | Readiness::WRITABLE),
+            Readiness::WRITABLE
+        );
         fd_close(0, fd).unwrap();
         cleanup();
     }
@@ -1423,7 +1426,7 @@ mod netlink {
         put_iovec(page, 1, page + PAYLOAD as u64 + 64, 7);
         scratch::write_bytes(
             page + MSG_NAME as u64,
-            &netlink::encode_sockaddr_nl(6102, 0),
+            &netlink_uapi::encode_sockaddr_nl(6102, 0),
         );
         put_msghdr(
             page,
@@ -1498,7 +1501,10 @@ mod netlink {
         let page = scratch::user_page();
         scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
         put_iovec(page, 0, page + PAYLOAD as u64, 7);
-        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink_uapi::encode_sockaddr_nl(0, 2),
+        );
         put_msghdr(
             page,
             page + MSG_NAME as u64,
@@ -1532,7 +1538,10 @@ mod netlink {
         fd_close(0, closed).unwrap();
         scratch::write_bytes(page + PAYLOAD as u64, b"libudev");
         put_iovec(page, 0, page + PAYLOAD as u64, 7);
-        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink_uapi::encode_sockaddr_nl(0, 2),
+        );
         put_msghdr(
             page,
             page + MSG_NAME as u64,
@@ -1607,7 +1616,7 @@ mod netlink {
         put_iovec(page, 0, page + PAYLOAD as u64, 7);
         scratch::write_bytes(
             page + MSG_NAME as u64,
-            &netlink::encode_sockaddr_nl(6302, 0),
+            &netlink_uapi::encode_sockaddr_nl(6302, 0),
         );
 
         // Null control pointer with a non-zero length.
@@ -1837,7 +1846,7 @@ mod netlink {
         );
 
         let event = b"add@/devices/virtual/test0\0ACTION=add\0\0";
-        let delivered = crate::kernel_services::net_api::netlink::broadcast_uevent(event);
+        let delivered = crate::dispatch::net::netlink::broadcast_uevent(event);
         assert!(delivered >= 1);
 
         let page = scratch::user_page();
@@ -1922,7 +1931,7 @@ mod netlink {
         put_iovec(page, 1, page + PAYLOAD as u64 + 32, 5);
         scratch::write_bytes(
             page + MSG_NAME as u64,
-            &netlink::encode_sockaddr_nl(worker_pid, 0),
+            &netlink_uapi::encode_sockaddr_nl(worker_pid, 0),
         );
         put_msghdr(
             page,
@@ -1955,7 +1964,10 @@ mod netlink {
 
         scratch::write_bytes(page + PAYLOAD as u64 + 256, b"libudev-event");
         put_iovec(page, 0, page + PAYLOAD as u64 + 256, 13);
-        scratch::write_bytes(page + MSG_NAME as u64, &netlink::encode_sockaddr_nl(0, 2));
+        scratch::write_bytes(
+            page + MSG_NAME as u64,
+            &netlink_uapi::encode_sockaddr_nl(0, 2),
+        );
         put_msghdr(
             page,
             page + MSG_NAME as u64,
@@ -2022,7 +2034,7 @@ mod netlink {
         let page = scratch::user_page();
         scratch::write_bytes(page + DATA as u64, b"e\0");
         let (addr, len) = sockaddr_nl(SOCKADDR, 6502, 0);
-        for _ in 0..netlink::MAX_QUEUED_MESSAGES {
+        for _ in 0..crate::kernel_services::net_api::netlink::MAX_QUEUED_MESSAGES {
             assert_eq!(
                 dispatch(
                     nr::SENDTO,
@@ -2089,25 +2101,33 @@ mod netlink {
         let page = scratch::user_page();
 
         let (result, value, len) = (
-            setsockopt_int(fd, SOL_SOCKET, crate::kernel_services::net::SO_TIMESTAMP, 1),
+            setsockopt_int(
+                fd,
+                SOL_SOCKET,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP,
+                1,
+            ),
             0,
             0,
         );
         assert_eq!(result, 0);
         let _ = (value, len);
-        let (result, value, len) =
-            getsockopt_int(fd, SOL_SOCKET, crate::kernel_services::net::SO_TIMESTAMP);
+        let (result, value, len) = getsockopt_int(
+            fd,
+            SOL_SOCKET,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP,
+        );
         assert_eq!((result, value, len), (0, 1, 4));
         let (_, newer, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMP_NEW,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP_NEW,
         );
         assert_eq!(newer, 0);
         let (_, ns, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMPNS_OLD,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPNS_OLD,
         );
         assert_eq!(ns, 0);
 
@@ -2115,7 +2135,7 @@ mod netlink {
             setsockopt_int(
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPNS_NEW,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPNS_NEW,
                 1
             ),
             0
@@ -2123,29 +2143,30 @@ mod netlink {
         let (_, ns_new, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMPNS_NEW,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPNS_NEW,
         );
         let (_, ts_new, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMP_NEW,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP_NEW,
         );
         let (_, ts_old, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMP_OLD,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP_OLD,
         );
         let (_, ns_old, _) = getsockopt_int(
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_TIMESTAMPNS_OLD,
+            crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPNS_OLD,
         );
         assert_eq!((ns_new, ts_new, ts_old, ns_old), (1, 1, 0, 0));
 
         // SO_TIMESTAMPING accepts a 4-byte flags int or an 8-byte
         // `struct so_timestamping`.
-        let flags = (crate::kernel_services::net::SOF_TIMESTAMPING_RX_SOFTWARE
-            | crate::kernel_services::net::SOF_TIMESTAMPING_SOFTWARE) as i32;
+        let flags = (crate::dispatch::net::sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE
+            | crate::dispatch::net::sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE)
+            as i32;
         scratch::write_i32(page + DATA as u64, flags);
         scratch::write_i32(page + DATA as u64 + 4, 0);
         assert_eq!(
@@ -2153,7 +2174,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPING_OLD,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_OLD,
                 page + DATA as u64,
                 8,
                 0,
@@ -2166,7 +2187,7 @@ mod netlink {
                 nr::GETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPING_OLD,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_OLD,
                 page + DATA as u64,
                 page + ADDRLEN as u64,
                 0,
@@ -2182,7 +2203,7 @@ mod netlink {
                 setsockopt_int(
                     fd,
                     SOL_SOCKET,
-                    crate::kernel_services::net::SO_TIMESTAMPING_OLD,
+                    crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_OLD,
                     bad
                 ),
                 Errno::EINVAL.as_i64(),
@@ -2193,7 +2214,7 @@ mod netlink {
             setsockopt_int(
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPING_OLD,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_OLD,
                 1 << 16
             ),
             Errno::EINVAL.as_i64()
@@ -2202,7 +2223,7 @@ mod netlink {
             setsockopt_int(
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPING_OLD,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_OLD,
                 1 << 12
             ),
             Errno::EINVAL.as_i64()
@@ -2212,13 +2233,16 @@ mod netlink {
             setsockopt_int(
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PASSRIGHTS,
+                crate::dispatch::net::sockopt_uapi::SO_PASSRIGHTS,
                 1
             ),
             0
         );
-        let (_, passrights, _) =
-            getsockopt_int(fd, SOL_SOCKET, crate::kernel_services::net::SO_PASSRIGHTS);
+        let (_, passrights, _) = getsockopt_int(
+            fd,
+            SOL_SOCKET,
+            crate::dispatch::net::sockopt_uapi::SO_PASSRIGHTS,
+        );
         assert_eq!(passrights, 1);
 
         // SO_ATTACH_FILTER/DETACH_FILTER accept a structurally valid fprog.
@@ -2234,7 +2258,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_ATTACH_FILTER,
+                crate::dispatch::net::sockopt_uapi::SO_ATTACH_FILTER,
                 page + DATA as u64,
                 16,
                 0,
@@ -2246,7 +2270,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_ATTACH_FILTER,
+                crate::dispatch::net::sockopt_uapi::SO_ATTACH_FILTER,
                 page + DATA as u64,
                 8,
                 0,
@@ -2258,7 +2282,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_ATTACH_FILTER,
+                crate::dispatch::net::sockopt_uapi::SO_ATTACH_FILTER,
                 0,
                 16,
                 0,
@@ -2270,7 +2294,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 fd,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_DETACH_FILTER,
+                crate::dispatch::net::sockopt_uapi::SO_DETACH_FILTER,
                 page + DATA as u64,
                 16,
                 0,
@@ -2338,7 +2362,7 @@ mod netlink {
             setsockopt_int(
                 receiver,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMP,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP,
                 1
             ),
             0
@@ -2394,13 +2418,14 @@ mod netlink {
             setsockopt_int(
                 receiver2,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPNS_NEW,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPNS_NEW,
                 1
             ),
             0
         );
-        let flags = (crate::kernel_services::net::SOF_TIMESTAMPING_RX_SOFTWARE
-            | crate::kernel_services::net::SOF_TIMESTAMPING_SOFTWARE) as i32;
+        let flags = (crate::dispatch::net::sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE
+            | crate::dispatch::net::sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE)
+            as i32;
         scratch::write_i32(page + DATA as u64, flags);
         scratch::write_i32(page + DATA as u64 + 4, 0);
         assert_eq!(
@@ -2408,7 +2433,7 @@ mod netlink {
                 nr::SETSOCKOPT,
                 receiver2,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMPING_NEW,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMPING_NEW,
                 page + DATA as u64,
                 8,
                 0,
@@ -2508,7 +2533,7 @@ mod netlink {
             setsockopt_int(
                 receiver,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PASSCRED,
+                crate::dispatch::net::sockopt_uapi::SO_PASSCRED,
                 1
             ),
             0
@@ -2517,7 +2542,7 @@ mod netlink {
             setsockopt_int(
                 receiver,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_TIMESTAMP,
+                crate::dispatch::net::sockopt_uapi::SO_TIMESTAMP,
                 1
             ),
             0
@@ -2557,7 +2582,7 @@ mod netlink {
             setsockopt_int(
                 receiver,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PASSCRED,
+                crate::dispatch::net::sockopt_uapi::SO_PASSCRED,
                 0
             ),
             0

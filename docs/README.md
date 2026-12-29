@@ -7,12 +7,15 @@ que antes vivía en el antiguo `kernel-abi` (errno, syscalls, flags, estructuras
 `statfs`, tiempos e identidad con `SYSNAME="Linux"`), el motor seccomp
 (`src/seccomp/{mod,abi,engine,tests}.rs`) y el codec Linux del frame de señal
 (`src/signal_frame.rs`: `rt_sigframe`, `siginfo_t`, `ucontext_t`,
-`sigreturn`), además del adaptador de kernel Linux `dispatch/` (62 archivos,
-movido desde el antiguo `kernel/src/syscall/`), que traduce los syscalls a los
-servicios neutrales de `kernel-services`, instala sus hooks y devuelve
-`-errno`. `src/structs.rs` aloja `SignalfdSiginfo`, `UtsName`, `SigEvent` y
-`SockaddrIn` (movidos desde `kavrion-abi`) y reexporta los tipos neutrales que
-quedan en `kavrion_abi::types`.
+`sigreturn`), `security_uapi/`, las vistas Linux `linux_views/` (`proc`,
+`sysfs`, `cgroup2`, `devfs`, `devpts`, `kmsg`, `uapi`), el runtime Linux
+`user_runtime/` y el adaptador de kernel Linux `dispatch/` (más de 130 archivos
+`.rs`, movido desde el antiguo `kernel/src/syscall/`), que traduce los syscalls
+a los servicios neutrales de `kernel-services`, instala sus hooks y devuelve
+`-errno`. `src/structs.rs` aloja todos los layouts POSIX/Linux movidos desde
+neutral (`Timeval`, `Rlimit`, `Itimerval`, `Itimerspec`, `Termios`, `WinSize`,
+`SignalfdSiginfo`, `UtsName`, `SigEvent`, `SockaddrIn`) y solo reexporta
+`Timespec` y tipos neutrales que siguen en `kavrion_abi::types`.
 
 El contrato Linux se traduce a `kavrion-abi` mediante `convert` y `personality`
 (`AbiPersonality` con `AbiId::LINUX`). La feature `kernel-adapter` (default)
@@ -22,9 +25,11 @@ compila `dispatch/`, `signal_frame.rs` y el motor seccomp; para userland se usa
 (`seccomp::abi` incluido). `abi-native` no depende de `abi-linux`.
 `repos/kernel` declara `abi-linux` como dependencia opcional y solo la activa
 con la feature `abi-linux` (perfil Arch-compat); el build por defecto es
-native-only. `kernel-user` usa `default-features = false` (solo contrato, sin
-`kernel-services`). El repo incluye además el manifiesto `abi-linux.toml`
-(schema 1, `default = false`) y el `PKGBUILD` de `kavrion-abi-linux`. Esta
+native-only. `repos/user` (`kernel-user`) es userland nativo KNA-1 sobre
+`kavrion-abi`; el runtime Linux está en `abi_linux::user_runtime` (feature
+`user-runtime`). El repo incluye además el manifiesto `abi-linux.toml`
+(schema 1, `default = false`, `contract_tests=50`, `adapter_tests=723`) y el
+`PKGBUILD` de `kavrion-abi-linux`. Esta
 carpeta no sustituye al código ni a los tests: sirve para localizar rápido qué
 documento explica cada decisión, qué archivo implementa cada pieza y qué test
 fija el comportamiento.
@@ -57,11 +62,14 @@ archivos.
 | [`tecnica.md`](tecnica.md) | Decisiones de diseño, traducción, personalidad, cobertura, testing y fases. | Para entender por qué un tipo, error o adaptador es así. | Implementador y reviewer. | §3 Decisiones, §4 Interfaz, §5 Niveles, §6 Testing, §7 Fases |
 | [`estructura.md`](estructura.md) | Árbol de `src/`, responsabilidad por archivo, mapa de módulos, tests, dónde añadir código y límites. | Antes de crear un tipo, mover un módulo o revisar límites de dependencia. | Implementador e integrador. | §2 Responsabilidad, §4 Dónde añadir, §6 Qué no entra, §7 Límites |
 
-No hay carpeta `tests/`, `benches/` ni `examples/` en este repo. Los 404 tests
-de host con `kernel-adapter` (49 de contrato + 336 de dispatcher + 9 del motor
-seccomp + 10 de `signal_frame`) viven en `#[cfg(test)] mod tests` dentro de
-`src/`; con `--no-default-features` se ejecutan los 49 tests del contrato
-standalone (los 2 de `seccomp::abi` están incluidos en esos 49).
+No hay carpeta `tests/`, `benches/` ni `examples/` en este repo. Los tests de
+host viven en `#[cfg(test)] mod tests` dentro de `src/`: con el default
+(`kernel-adapter` + `user-runtime`) se ejecuta el contrato (50) más el
+adaptador (**723 tests**: dispatcher, seccomp, `signal_frame`, `security_uapi`,
+`linux_views`, `linux_entry`, `user_runtime` y tests movidos de servicios/fs/
+net/gfx) = **773 tests**; con `--no-default-features` quedan los **50 tests**
+del contrato standalone. El bloque `conformance` de `abi-linux.toml` está
+sincronizado (50/723).
 
 ## Mapa orientado a tareas
 
@@ -76,6 +84,9 @@ standalone (los 2 de `seccomp::abi` están incluidos en esos 49).
 | ¿Qué constantes de capabilities y layout de `capget`/`capset` hay? | `tecnica.md` §3.5 | [`../src/caps.rs`](../src/caps.rs) | `capability_numbers_match_linux`, `user_header_layout_is_eight_bytes`, `user_data_layout_is_twelve_bytes` |
 | ¿Qué seccomp y cuotas modela la capa Linux? | `tecnica.md` §3.8 | [`../src/seccomp/`](../src/seccomp/), [`../src/quota.rs`](../src/quota.rs) | `seccomp_layouts_match_x86_64_linux`, `quota_commands_match_linux`, `dqblk_layout_matches_x86_64_linux` |
 | ¿Cómo se instalan los hooks ABI y el frame de señal Linux? | `tecnica.md` §3.13 y §3.14 | [`../src/dispatch/mod.rs`](../src/dispatch/mod.rs), [`../src/signal_frame.rs`](../src/signal_frame.rs) | `installed_hooks_route_service_entries_to_the_codec`, `signal_frame_layout_is_22_words_plus_restorer_magic_and_mask` |
+| ¿Dónde está la uAPI Linux de red, netlink, cmsg y unix addr? | `estructura.md` §2 (`dispatch/`) | [`../src/dispatch/net/`](../src/dispatch/net/) (`sockopt_uapi.rs`, `cmsg.rs`, `unix_addr.rs`, `netlink_uapi.rs`, `netlink/**`, `linux_errno`) | Tests de `dispatch/net/` (sockopt, cmsg, rights, unix addr, netlink/route, mmsg, icmp, vector) |
+| ¿Dónde está la uAPI Linux de DRM e input? | `estructura.md` §2 (`dispatch/`) | [`../src/dispatch/io/drm/`](../src/dispatch/io/drm/), [`../src/dispatch/io/input/`](../src/dispatch/io/input/) (`input_event` 24 B, `EVIOC*`, `EV_*`, `drm_*`, `DRM_IOCTL_*`, codecs) | Tests de `dispatch/io/{drm,input}` |
+| ¿Dónde viven el formato de ejecución Linux, RLIMIT, vistas y file caps? | `estado.md` | [`../src/dispatch/process/exec/`](../src/dispatch/process/exec/), `dispatch/process/rlimit.rs`, [`../src/linux_views/`](../src/linux_views/), [`../src/security_uapi/`](../src/security_uapi/) | Tests de `dispatch/process/`, `linux_views/`, `security_uapi/` |
 | ¿Dónde añado una syscall Linux y actualizo `MAX_NR`? | `estructura.md` §4 "Nueva syscall Linux" | [`../src/syscall.rs`](../src/syscall.rs) | `common_syscall_numbers` |
 | ¿Qué identidad ve el userland Linux y qué viene de Kavrion? | `tecnica.md` §3.2 | [`../src/identity.rs`](../src/identity.rs) | `identity_stays_linux_compatible_while_naming_kavrion` |
 | ¿Dónde están las constantes de la API nueva de montaje? | `tecnica.md` §3.7 | [`../src/mount.rs`](../src/mount.rs) | `mount_attr_layout_matches_linux`, `mount_attribute_bits_match_neutral_contract` |
@@ -100,16 +111,21 @@ standalone (los 2 de `seccomp::abi` están incluidos en esos 49).
 | `signal` | [`../src/signal.rs`](../src/signal.rs) | Señales y flags de señal. | `Signal`, `SIG*`, `action`, `sig`, `sfd`, `sigev`, `SI_*`. | 2 |
 | `socket` | [`../src/socket.rs`](../src/socket.rs) | Control de sockets (`SCM_CREDENTIALS`). | `Ucred` (ej. `PeerCredentials`), `CmsgHdr`. | 1 |
 | `statfs` | [`../src/statfs.rs`](../src/statfs.rs) | Magias y flags de `statfs`. | `*_MAGIC`, módulo `st`. | 2 |
-| `structs` | [`../src/structs.rs`](../src/structs.rs) | Estructuras `repr(C)` de userspace Linux; reexporta los tipos neutrales que siguen en `kavrion-abi` y define localmente los movidos desde neutral. | `Timespec`, `Timeval`, `Rlimit`, `Termios`, `WinSize`, `Itimerspec`, `Itimerval` (reexportados); `SignalfdSiginfo`, `UtsName`, `SigEvent`, `SockaddrIn`, `Stat`, `OpenHow`, `XattrArgs`, `IoVec`, `PollFd`, `Fsid`, `Statfs`, `SockaddrNl`, `SockaddrUn`, `StatxTimestamp`, `Statx`, `EpollEvent`, `CloneArgs`, `LinuxDirent`, `LinuxDirent64`, `Ucred`, `CmsgHdr`. | 18 |
+| `structs` | [`../src/structs.rs`](../src/structs.rs) | Estructuras `repr(C)` de userspace Linux; reexporta `Timespec` y define localmente todos los layouts movidos desde neutral y los Linux-only. | `Timespec` (reexport); `Timeval`, `Rlimit`, `Itimerspec`, `Itimerval`, `Termios`, `WinSize`, `SignalfdSiginfo`, `UtsName`, `SigEvent`, `SockaddrIn`, `Stat`, `OpenHow`, `XattrArgs`, `IoVec`, `PollFd`, `Fsid`, `Statfs`, `SockaddrNl`, `SockaddrUn`, `StatxTimestamp`, `Statx`, `EpollEvent`, `CloneArgs`, `LinuxDirent`, `LinuxDirent64`, `Ucred`, `CmsgHdr`. | 18 |
 | `syscall` | [`../src/syscall.rs`](../src/syscall.rs) | Números de syscall Linux x86_64 y dominios asociados. | `MAX_NR`, `nr`, `inotify`, `ioprio`, `waitid`. | 2 |
 | `time` | [`../src/time.rs`](../src/time.rs) | Relojes, timerfd y helpers de tiempo; reexporta `kavrion_abi::time`. | `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC_U64`, `tfd::*`, `Itimerspec`/`Itimerval`/`Timeval`/`Timespec`. | 1 |
 | `types` | [`../src/types.rs`](../src/types.rs) | Escalares neutrales reexportados y constantes Linux de argumentos. | `Pid`..`ClockId`, `seek`, `SyscallResult`, `STD*_FILENO`, `at`, `wait`, `rename`. | 2 |
-| `dispatch` (feature `kernel-adapter`) | [`../src/dispatch/`](../src/dispatch/) | Adaptador kernel Linux: handlers de syscalls sobre `kernel-services`, wrappers `Errno`, completions de pending y `install_kernel_hooks()`. | `dispatch()`, `install_kernel_hooks()`, `install_result_encoder()` y los módulos `fs`, `process`, `net`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `user`, etc. | 336 |
+| `dispatch` (feature `kernel-adapter`) | [`../src/dispatch/`](../src/dispatch/) | Adaptador kernel Linux: handlers de syscalls sobre `kernel-services`, wrappers `Errno`, completions de pending, uAPI Linux extraída (red/netlink, DRM/input, proceso/exec/rlimit, montajes, consola, poll/select, SysV IPC, klog) e `install_kernel_hooks()`. | `dispatch()`, `install_kernel_hooks()`, `install_result_encoder()` y los módulos `fs`, `process`, `net`, `io`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `user`, etc. | 723 (adaptador) |
+| `security_uapi` (feature `kernel-adapter`) | [`../src/security_uapi/`](../src/security_uapi/) | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec; hooks `ExecPolicyHook`/`FilePrivilegeReader`/`PrivilegePolicy`. | `install_hooks()`, `file_caps`, `securebits`. | incluidos en adaptador |
+| `linux_views` (feature `kernel-adapter`) | [`../src/linux_views/`](../src/linux_views/) | Vistas Linux completas (`proc/`, `sysfs/`, `cgroup2/`, `devfs/`, `devpts/`, `kmsg.rs`, `uapi.rs`) instaladas en los contenedores neutrales de `kernel-fs`. | `install()`, `uninstall()`, `uapi::*`, `proc::*`, `sysfs::SysFs`, `cgroup2::Cgroup2Fs`, `devfs`, `devpts`, `kmsg`. | incluidos en adaptador |
+| `user_runtime` (feature `user-runtime`) | [`../src/user_runtime/`](../src/user_runtime/) | Runtime Linux opcional movido de `kernel-user`: wrappers de syscall, E/S y plan de init Linux. | `rt::*`, `io::*`, `init::*`. | incluidos en adaptador |
 
-Total: 404 tests de host con `kernel-adapter` (49 de contrato + 336 del
-dispatcher + 9 del motor seccomp + 10 de `signal_frame`; los 2 tests de
-`seccomp::abi` ya están dentro de los 49 de contrato). La tabla no repite el
-detalle de cada campo; para eso está `tecnica.md` §3 y el propio código.
+Total: **773 tests** de host con el default (`kernel-adapter` + `user-runtime`):
+50 de contrato standalone (incluidos los 2 de `seccomp::abi`) y 723 de
+adaptador (dispatcher, motor seccomp, `signal_frame`, `security_uapi`,
+`linux_views`, `linux_entry`, `user_runtime` y tests movidos de servicios/fs/
+net/gfx). La tabla no repite el detalle de cada campo; para eso está
+`tecnica.md` §3 y el propio código.
 
 ## Superficie pública y contratos estables
 
@@ -124,11 +140,12 @@ detalle de cada campo; para eso está `tecnica.md` §3 y el propio código.
   nombre `linux` y `error_value = -errno`; no asigna memoria ni comparte estado
   global.
 - Los tipos compartidos que siguen en `kavrion-abi` se reexportan (escalares,
-  `Timespec`, `Timeval`, `Rlimit`, `Termios`, `WinSize`, `Itimerval`,
-  `Itimerspec`, `PeerCredentials`/`Ucred`, `OpenFlags`, `AccessMode`, xattr,
+  `Timespec`, `PeerCredentials`/`Ucred`, `OpenFlags`, `AccessMode`, xattr,
   identidad de producto, bits `MOUNT_ATTR_*`, `CLOCK_*`): no se duplican.
-  `SigEvent`, `SignalfdSiginfo`, `SockaddrIn` y `UtsName` se movieron desde
-  `kavrion-abi` a `structs.rs` y son ya layouts propios de esta capa.
+  Todos los layouts POSIX/Linux de tiempo, terminal, límites y señales
+  (`Timeval`, `Rlimit`, `Itimerval`, `Itimerspec`, `Termios`, `WinSize`,
+  `SigEvent`, `SignalfdSiginfo`, `SockaddrIn` y `UtsName`) viven ya en
+  `structs.rs` y son layouts propios de esta capa.
 - `seccomp::abi` (constantes/structs) está siempre disponible; el motor
   (`seccomp::engine`) y `signal_frame.rs` solo con `kernel-adapter`.
 - Los flags propios de esta capa (`MapFlags`, `ProtFlags`, `CloneFlags`,
@@ -173,8 +190,8 @@ traducción explícita de errores y descriptor de personalidad.
 
 | Tipo | Qué cubre | Comando |
 |---|---|---|
-| Host (404) | Contrato Linux (errno/capabilities/syscalls/señales/flags/layouts/montaje/cuotas/seccomp/statfs), dispatcher kernel (`fs`, `process`, `net`, `poll/epoll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`), motor seccomp (9 tests) y codec `signal_frame` (10 tests). | `cargo test -p abi-linux --offline -- --test-threads=1` |
-| Contrato standalone (49) | El contrato Linux sin `kernel-adapter` ni servicios. | `cargo test -p abi-linux --no-default-features --offline` |
+| Host (773) | Contrato Linux (errno/capabilities/syscalls/señales/flags/layouts/montaje/cuotas/seccomp/statfs), dispatcher kernel (`fs`, `process`, `net`, `io`/DRM/input/console, `poll/epoll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`), motor seccomp (9 tests), codec `signal_frame` (10 tests), `security_uapi`, `linux_views` y `user_runtime`. | `cargo test -p abi-linux --offline -- --test-threads=1` |
+| Contrato standalone (50) | El contrato Linux sin `kernel-adapter` ni servicios. | `cargo test -p abi-linux --no-default-features --offline` |
 | Compilación bare-metal | Que el crate compila para el target del kernel sin `std`. | `cargo check -p abi-linux --target x86_64-unknown-none --offline` |
 | Lint | Ausencia de avisos en el crate y sus tests. | `cargo clippy -p abi-linux --all-targets --offline -- -D warnings` |
 | Integración externa | Registro y despacho de la personalidad Linux a través de `kernel` y el userland Arch-compat. | Tests de `kernel`, smokes de `repos/tests` y E2E libvirt |
@@ -186,45 +203,52 @@ Linux a través de `kernel` y del userland del perfil compat.
 
 - Fase 1 completada: el contrato Linux está separado de `kavrion-abi`, con
   `convert`, `personality` y reexportación de los tipos neutrales que siguen en
-  `kavrion-abi`. Fase 2/3: el dispatcher Linux vive en `src/dispatch/` (62
-  archivos movidos desde `repos/kernel/src/syscall/`) como adaptador fino sobre
-  `kernel-services`, activado por la feature `kernel-adapter` (default del
-  crate), desactivable con `default-features = false` para userland. Además se
-  movieron aquí `src/seccomp/{mod,abi,engine,tests}.rs` (motor seccomp y estado
-  por slot) y `src/signal_frame.rs` (codec Linux de entrega/retorno de señal);
+  `kavrion-abi`. Fase 2/3: el dispatcher Linux vive en `src/dispatch/` (más de
+  130 archivos, con toda la uAPI Linux extraída de red/netlink, DRM/input,
+  proceso/exec/rlimit, montajes, consola/termios, poll/select, SysV IPC, klog y
+  time) como adaptador fino sobre `kernel-services`, activado por la feature
+  `kernel-adapter` (default del crate), desactivable con
+  `default-features = false` para userland. Además viven aquí
+  `src/seccomp/{mod,abi,engine,tests}.rs`, `src/signal_frame.rs`,
+  `src/security_uapi/`, `src/linux_views/` (`proc`, `sysfs`, `cgroup2`, `devfs`,
+  `devpts`, `kmsg`, `uapi`) y `src/user_runtime/` (feature `user-runtime`).
   `dispatch::install_kernel_hooks()` registra result encoder, hooks de política
-  seccomp, `waitid`/`wait4`, signal-wait, signalfd, inotify y signal-frame en
-  `kernel-services`. La composición del kernel (`repos/kernel/src/abi.rs`)
+  seccomp, exec-formato, `security_uapi`, `waitid`/`wait4`, signal-wait,
+  signalfd, inotify, poll/select, SysV IPC y signal-frame; `linux_views::install()`
+  instala las vistas. La composición del kernel (`repos/kernel/src/abi.rs`)
   registra `NativePersonality` siempre y `LinuxPersonality` solo con la feature
   `abi-linux`; el build por defecto es native-only y el perfil Arch-compat
   activa la feature explícitamente y fija PID 1 a `AbiId::LINUX`.
 - La capa es opcional en la composición; `abi-native` no depende de ella y el
   default de `kernel` no la enlaza (`cargo tree -p kernel` no muestra
-  `abi-linux`). `kernel-user` declara `abi-linux` con
-  `default-features = false` (solo contrato; sin `kernel-services`). El
-  paquete base ya existe: manifiesto `abi-linux.toml` (schema 1, id `linux`,
-  `default = false`, `kernel-adapter`, runtimes arch/systemd/hyprland/xpm y
-  bloque `conformance` pendiente de sincronizar con los 404 tests) y `PKGBUILD`
-  de `kavrion-abi-linux` (provides `abi-linux`, depends `kavrion-kernel`,
-  instala `/usr/lib/kavrion/abis/abi-linux/manifest.toml`). El perfil
-  Arch-compat sigue necesitando la capa para systemd/Hyprland/xpm.
+  `abi-linux`). El paquete base ya existe: manifiesto `abi-linux.toml` (schema
+  1, id `linux`, `default = false`, `kernel-adapter`, runtimes arch/systemd/
+  hyprland/xpm, `contract_tests=50`, `adapter_tests=723`, `signed=false`) y
+  `PKGBUILD` de `kavrion-abi-linux` (provides `abi-linux`, depends
+  `kavrion-kernel`, instala `/usr/lib/kavrion/abis/abi-linux/manifest.toml`). El
+  perfil Arch-compat sigue necesitando la capa para systemd/Hyprland/xpm.
 - Los tests del dispatcher activan la feature `test-support` de `kernel-services`
   (dev-dependency) para acceder a sus helpers de prueba sin afectar al build
   normal; `lib.rs` hace `pub use kernel_services` con `kernel-adapter`.
 - Tablas wire de protocolo que siguen siendo codecs locales de sus crates, no
   capas de personalidad ni deuda de ABI de userspace:
-  - `kernel-net`: `linux_errno` en `netlink/route/wire.rs` traduce errores para
-    rtnetlink (protocolo netlink).
+  - `kernel-net`: `linux_errno` en `netlink/route/wire.rs` y tablas numéricas
+    rtnetlink privadas en `netlink/route.rs` (sin API pública; la API neutral
+    es `kernel_net::network` y `network/convert.rs` traduce).
   - `kernel-fs`: `wire_error`/`map_wire_error` en `ninep/proto.rs` traducen
     `Rlerror` de 9P2000.L (protocolo 9P).
-- Deuda restante honesta del refactor (superficies de servicio/protocolo):
-  `/proc`, `/sys`, cgroup2 y sus backends en `kernel-fs`/servicios; netlink y
-  `net/netlink_socket`; DRM/input/console termios e ioctls UAPI; structs
-  POSIX/Linux compartidos (`Termios`, `WinSize`, `Timeval`, `Itimerval`,
-  `Itimerspec`, `Rlimit`) en `kavrion-abi`; y loader ELF/auxv/platform Linux en
-  servicios. El servidor KNA-1 nativo completo (VM/IPC/FS por handles), el
-  userland ring3 nativo, ARM/aarch64 y microkernel siguen siendo el siguiente
-  gran bloque.
+- Deuda restante honesta: `abi-linux.toml` `signed=false` (sin clave del
+  propietario en el workspace); faltan `Rusage`, `SigAction` y `SigSet` en
+  `structs.rs`; `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`
+  conservan fallback mínimo neutral para tests nativos; `services/src/fd/
+  mount.rs` y comentarios residuales; `repos/tests/userland/compositor.rs` usa
+  constantes DRM antiguas (fuera de workspace tests); el wrapper
+  `dynamic::plan_main(&Elf64Header)`/`ElfError` en services lo usa
+  `dispatch/mm.rs`; `core/policy.rs` default `AllowUser` (nativo instala
+  `Strict`). Los servicios/servidores KNA-1 nativos completos (`TASK_SPAWN`,
+  transferencia de handles IPC, VM shared/reserve/guard/parcial, timers
+  wait-queue), el userland ring3 nativo, ARM/aarch64 y microkernel siguen
+  pendientes.
 - Faltan `Rusage`, `SigAction` y `SigSet` (`OPENAT2`, `OpenHow`, `Itimerval` y
   los flags `RESOLVE_*` de `openat2` ya están en `dispatch/fs_extra`); `from_i32()`
   no es exhaustivo; la conformidad automática contra headers de Linux sigue
@@ -259,12 +283,13 @@ abi-linux (contrato) -> kavrion-abi -> (nada)
 abi-linux (feature kernel-adapter) -> kernel-core, kernel-services
 abi-native -> kavrion-abi                      # no depende de abi-linux
 kernel -> abi-linux                            # opcional: feature `abi-linux`
-kernel-user -> abi-linux (default-features = false)
+kernel-user -> kavrion-abi (userland nativo KNA-1; runtime Linux en abi_linux::user_runtime)
 ```
 
 No debe haber dependencias circulares ni crates externos dentro de
 `abi-linux`. `kernel-services` solo se enlaza con la feature `kernel-adapter`;
-`default-features = false` deja el contrato standalone para userland. La
+`default-features = false` deja el contrato standalone para consumidores de
+biblioteca/kernel. La
 dependencia `abi-linux` de `kernel` es `optional = true`; `default` de `kernel`
 contiene `abi-native` y no `abi-linux`, y la feature `abi-linux` activa
 `dep:abi-linux` (verificado por `repos/core/tests/architecture.rs`).

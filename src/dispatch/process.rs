@@ -3,9 +3,8 @@
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
 use abi_linux::Errno;
 use abi_linux::ErrnoExt;
-use abi_linux::caps::{CAP_SYS_NICE, CAP_SYS_RESOURCE};
+use abi_linux::caps::CAP_SYS_NICE;
 use abi_linux::signal::SIGCHLD;
-use abi_linux::structs::Rlimit;
 use abi_linux::syscall::waitid as waitid_abi;
 use kernel_core::KernelError;
 use kernel_core::mem::Frame;
@@ -19,15 +18,15 @@ use crate::kernel_services::process::{
 
 use super::decode_pid;
 use super::fs::resolve_user_path;
-use super::user::{
-    read_user, user_cstr, user_slice_mut, user_slice_mut_for, user_string_array, write_user,
-};
+use super::user::{user_cstr, user_slice_mut, user_slice_mut_for, user_string_array};
 use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS, MAX_EXEC_ENVP};
 
+mod exec;
+mod exec_format;
+mod rlimit;
 #[cfg(test)]
-pub(super) const RLIMIT_STACK: u64 = 3;
-#[cfg(test)]
-pub(super) const RLIMIT_NOFILE: u64 = 7;
+pub(super) use rlimit::{RLIMIT_NOFILE, RLIMIT_STACK, rlimit_for, store_limit_of_pid};
+pub(super) use rlimit::{limit_of_pid, sys_getrlimit, sys_prlimit64};
 /// File descriptor soft/hard limit matching the descriptor table size.
 #[cfg(test)]
 const NOFILE_LIMIT: u64 = crate::kernel_services::fd::FD_MAX as u64;
@@ -367,14 +366,25 @@ pub(super) fn sys_umask(mask: u64) -> i64 {
 /// (impossible on the live path, which needs `current_root`) cannot be turned
 /// into an `execve` failure; the refresh is best-effort and the syscall still
 /// reports success.
-fn after_exec_credentials(image: &crate::kernel_services::process::ExecImage) {
+fn after_exec_credentials(
+    image: &crate::kernel_services::process::ExecImage,
+) -> crate::kernel_services::process::ExecPolicy {
     let Ok(mut creds) = crate::kernel_services::process::current_credentials() else {
-        return;
+        return crate::kernel_services::process::ExecPolicy {
+            privileged: image.has_privilege_markers(),
+        };
     };
-    crate::kernel_services::process::apply_exec_credentials_current(&mut creds, image);
+    let policy = crate::kernel_services::process::apply_exec_credentials_current(&mut creds, image);
     // The store can only fail with `EAGAIN`/`EINVAL`; the process table is
     // already live and the transformation keeps `ngroups` valid.
     let _ = crate::kernel_services::process::set_current_credentials(creds);
+    policy
+}
+
+/// Install the Linux exec-format hooks (script, image format and auxv) in
+/// the neutral exec service.
+pub(super) fn install_exec_format_hook() {
+    exec::install_hooks();
 }
 
 /// `execve(path, argv, envp)`: replace the current image from the initramfs.
@@ -388,6 +398,9 @@ fn after_exec_credentials(image: &crate::kernel_services::process::ExecImage) {
 /// relative path is resolved against the cwd before `exec` strips the leading
 /// `/`.
 pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
+    if !crate::kernel_services::exec::exec_hooks_registered() {
+        install_exec_format_hook();
+    }
     let path = match user_cstr(path_ptr, MAX_PATH_LEN) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
@@ -417,9 +430,8 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
             crate::kernel_services::process::wake_vfork_waiters(
                 crate::kernel_services::process::current_pid(),
             );
-            after_exec_credentials(&image);
-            let privileged = image.file_caps.is_some() || image.setuid || image.setgid;
-            super::misc::reset_dumpable_after_exec(privileged);
+            let policy = after_exec_credentials(&image);
+            super::misc::reset_dumpable_after_exec(policy.privileged);
             0
         }
         Err(error) => error.as_errno().as_i64(),
@@ -620,112 +632,6 @@ pub(super) fn sys_pidfd_send_signal(pidfd: u64, signal: u64, info: u64, flags: u
     }
 }
 
-/// Default limit reported for a Linux resource number.
-#[cfg(test)]
-pub(super) fn rlimit_for(resource: u64) -> Result<Rlimit, Errno> {
-    let index = usize::try_from(resource).map_err(|_| Errno::EINVAL)?;
-    if index >= crate::kernel_services::process::RLIMIT_COUNT {
-        return Err(Errno::EINVAL);
-    }
-    Ok(crate::kernel_services::process::DEFAULT_RLIMITS[index])
-}
-
-/// Return the stored limit for `pid`, or the default when no override exists.
-fn limit_of_pid(pid: u64, resource: u64) -> Result<Rlimit, Errno> {
-    crate::kernel_services::process::limit_of_pid(pid, resource).map_err(Errno::from)
-}
-
-fn store_limit_of_pid(pid: u64, resource: u64, limit: Rlimit) -> Result<(), Errno> {
-    crate::kernel_services::process::store_limit_of_pid(pid, resource, limit).map_err(Errno::from)
-}
-
-/// `getrlimit(resource, rlim)`: copy the caller's limit to userspace.
-pub(super) fn sys_getrlimit(resource: u64, ptr: u64) -> i64 {
-    let pid = crate::kernel_services::process::current_pid();
-    let limit = if crate::kernel_services::process::process_table_ready() {
-        match crate::kernel_services::process::current_rlimit(resource) {
-            Ok(limit) => limit,
-            Err(error) => return error.as_errno().as_i64(),
-        }
-    } else {
-        match limit_of_pid(pid, resource) {
-            Ok(limit) => limit,
-            Err(errno) => return errno.as_i64(),
-        }
-    };
-    write_user(ptr, limit)
-}
-
-/// `prlimit64(pid, resource, new_limit, old_limit)`.
-///
-/// `pid == 0` selects the caller. Another PID must exist; changing another
-/// process's limits requires matching UID or `CAP_SYS_RESOURCE`. A non-null
-/// `new_limit` is validated (`rlim_cur <= rlim_max`) and stored in the
-/// per-PID table; raising the hard limit requires `CAP_SYS_RESOURCE`. The
-/// previous value is copied to a non-null `old_limit`.
-pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-    let requested = decode_pid(pid);
-    let current_pid = crate::kernel_services::process::current_pid();
-    let target_pid = if requested == 0 {
-        current_pid
-    } else {
-        let Ok(requested) = u64::try_from(requested) else {
-            return Errno::ESRCH.as_i64();
-        };
-        if requested != current_pid {
-            if crate::kernel_services::process::process_info(requested).is_none() {
-                return Errno::ESRCH.as_i64();
-            }
-            let caller = crate::kernel_services::process::current_credentials_or_root();
-            let target = crate::kernel_services::process::credentials_of(requested)
-                .unwrap_or_else(|_| Credentials::nobody());
-            let same_user = caller.euid == target.uid || caller.euid == target.euid;
-            if !same_user && !caller.has_cap_effective(CAP_SYS_RESOURCE) {
-                return Errno::EPERM.as_i64();
-            }
-        }
-        requested
-    };
-    let live_current =
-        target_pid == current_pid && crate::kernel_services::process::process_table_ready();
-    let old = if live_current {
-        match crate::kernel_services::process::current_rlimit(resource) {
-            Ok(limit) => limit,
-            Err(error) => return error.as_errno().as_i64(),
-        }
-    } else {
-        match limit_of_pid(target_pid, resource) {
-            Ok(limit) => limit,
-            Err(errno) => return errno.as_i64(),
-        }
-    };
-    if new_ptr != 0 {
-        let new = match read_user::<Rlimit>(new_ptr) {
-            Ok(new) => new,
-            Err(errno) => return errno.as_i64(),
-        };
-        if new.rlim_cur > new.rlim_max {
-            return Errno::EINVAL.as_i64();
-        }
-        let caller = crate::kernel_services::process::current_credentials_or_root();
-        if new.rlim_max > old.rlim_max && !caller.has_cap_effective(CAP_SYS_RESOURCE) {
-            return Errno::EPERM.as_i64();
-        }
-        if live_current
-            && let Err(error) = crate::kernel_services::process::set_current_rlimit(resource, new)
-        {
-            return error.as_errno().as_i64();
-        }
-        if let Err(errno) = store_limit_of_pid(target_pid, resource, new) {
-            return errno.as_i64();
-        }
-    }
-    if old_ptr != 0 {
-        return write_user(old_ptr, old);
-    }
-    0
-}
-
 /// `sched_getaffinity(pid, len, mask)`: report a single-CPU affinity mask.
 ///
 /// Only the calling process (pid 0 or its own pid) is supported; any other pid
@@ -760,6 +666,7 @@ pub(super) fn sys_sched_getaffinity(pid: u64, len: u64, ptr: u64) -> i64 {
 mod priority_tests {
     use super::*;
     use crate::dispatch::dispatch;
+    use abi_linux::structs::Rlimit;
     use abi_linux::syscall::nr;
     use kernel_core::sync::SpinLock;
 

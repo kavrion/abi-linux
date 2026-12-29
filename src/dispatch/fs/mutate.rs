@@ -268,7 +268,14 @@ pub(crate) fn sys_fchmodat2(dirfd: u64, ptr: u64, mode: u64, flags: u64) -> i64 
         Err(errno) => return errno.as_i64(),
     };
     let result = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        crate::kernel_services::vfs::chmod_nofollow(&absolute, mode)
+        // Linux has no lchmod: fchmodat2 with AT_SYMLINK_NOFOLLOW on a
+        // symbolic link fails with EOPNOTSUPP, while regular entries update.
+        use crate::kernel_services::fs::vfs::{S_IFLNK, S_IFMT};
+        match crate::kernel_services::vfs::lstat_path(&absolute) {
+            Ok(meta) if meta.mode & S_IFMT == S_IFLNK => Err(KernelError::OperationNotSupported),
+            Ok(_) => crate::kernel_services::vfs::chmod_nofollow(&absolute, mode),
+            Err(error) => Err(error),
+        }
     } else {
         crate::kernel_services::vfs::chmod(&absolute, mode)
     };
@@ -604,9 +611,9 @@ pub(crate) fn sys_ftruncate(fd: u64, length: u64) -> i64 {
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
     if length
-        > crate::kernel_services::process::rlimit_cur_for_slot(
+        > crate::kernel_services::process::resource_limit_for_slot(
             slot,
-            crate::kernel_services::process::RLIMIT_FSIZE as usize,
+            crate::kernel_services::process::Resource::FileSize,
         )
     {
         return Errno::EFBIG.as_i64();
@@ -626,9 +633,9 @@ pub(crate) fn sys_truncate(ptr: u64, length: u64) -> i64 {
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
     if length
-        > crate::kernel_services::process::rlimit_cur_for_slot(
+        > crate::kernel_services::process::resource_limit_for_slot(
             slot,
-            crate::kernel_services::process::RLIMIT_FSIZE as usize,
+            crate::kernel_services::process::Resource::FileSize,
         )
     {
         return Errno::EFBIG.as_i64();

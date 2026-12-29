@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
 use crate::kernel_services::fs::vfs::InodeRef;
+use crate::security_uapi::file_caps::{FileCapability, SECURITY_CAPABILITY};
 use abi_linux::Errno;
 use abi_linux::flags::xattr;
 use kernel_core::KernelError;
@@ -97,11 +98,11 @@ pub(super) fn set_xattr_inode(
     value: &[u8],
     flags: u32,
 ) -> i64 {
-    if name == crate::kernel_services::vfs::SECURITY_CAPABILITY {
+    if name == SECURITY_CAPABILITY {
         if let Err(error) = crate::kernel_services::vfs::require_setfcap() {
             return error.as_errno().as_i64();
         }
-        if let Err(error) = crate::kernel_services::process::FileCapability::parse(value) {
+        if let Err(error) = FileCapability::parse(value) {
             return error.as_errno().as_i64();
         }
         // Filesystems with persistent xattr support (ext4) store the
@@ -113,9 +114,10 @@ pub(super) fn set_xattr_inode(
             Err(KernelError::OperationNotSupported) => {}
             Err(error) => return error.as_errno().as_i64(),
         }
-        return match crate::kernel_services::vfs::store_capability(
+        return match crate::kernel_services::vfs::store_managed_xattr(
             inode.as_ref(),
             path,
+            SECURITY_CAPABILITY,
             value,
             flags,
         ) {
@@ -130,7 +132,7 @@ pub(super) fn set_xattr_inode(
 }
 
 fn remove_xattr_inode(inode: &InodeRef, path: Option<&str>, name: &str) -> i64 {
-    if name == crate::kernel_services::vfs::SECURITY_CAPABILITY {
+    if name == SECURITY_CAPABILITY {
         if let Err(error) = crate::kernel_services::vfs::require_setfcap() {
             return error.as_errno().as_i64();
         }
@@ -138,14 +140,22 @@ fn remove_xattr_inode(inode: &InodeRef, path: Option<&str>, name: &str) -> i64 {
             Ok(()) => return 0,
             Err(KernelError::NotSupported) | Err(KernelError::OperationNotSupported) => {}
             Err(KernelError::NoData) => {
-                return match crate::kernel_services::vfs::remove_capability(inode.as_ref(), path) {
+                return match crate::kernel_services::vfs::remove_managed_xattr(
+                    inode.as_ref(),
+                    path,
+                    SECURITY_CAPABILITY,
+                ) {
                     Ok(()) => 0,
                     Err(error) => error.as_errno().as_i64(),
                 };
             }
             Err(error) => return error.as_errno().as_i64(),
         }
-        return match crate::kernel_services::vfs::remove_capability(inode.as_ref(), path) {
+        return match crate::kernel_services::vfs::remove_managed_xattr(
+            inode.as_ref(),
+            path,
+            SECURITY_CAPABILITY,
+        ) {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
         };
@@ -165,8 +175,12 @@ fn get_xattr_inode(
     value_ptr: u64,
     size: u64,
 ) -> i64 {
-    let value = if name == crate::kernel_services::vfs::SECURITY_CAPABILITY {
-        match crate::kernel_services::vfs::read_capability_inode(inode.as_ref(), path) {
+    let value = if name == SECURITY_CAPABILITY {
+        match crate::kernel_services::vfs::read_managed_xattr(
+            inode.as_ref(),
+            path,
+            SECURITY_CAPABILITY,
+        ) {
             Some(value) => value,
             None => return Errno::ENODATA.as_i64(),
         }
@@ -201,14 +215,25 @@ fn list_xattrs_inode(inode: &InodeRef, path: Option<&str>, list_ptr: u64, size: 
     let mut names = match inode.list_xattrs() {
         Ok(names) => names,
         Err(error) => {
-            if crate::kernel_services::vfs::stored_capability(inode.as_ref(), path).is_some() {
+            if crate::kernel_services::vfs::stored_managed_xattr(
+                inode.as_ref(),
+                path,
+                SECURITY_CAPABILITY,
+            )
+            .is_some()
+            {
                 Vec::new()
             } else {
                 return error.as_errno().as_i64();
             }
         }
     };
-    crate::kernel_services::vfs::extend_xattr_list(inode.as_ref(), path, &mut names);
+    crate::kernel_services::vfs::extend_managed_xattr_list(
+        inode.as_ref(),
+        path,
+        SECURITY_CAPABILITY,
+        &mut names,
+    );
     let mut total = 0usize;
     for name in &names {
         let Some(next) = total.checked_add(name.len() + 1) else {

@@ -61,7 +61,7 @@
 //! timestamping de hardware y la entrega de `SCM_PIDFD` no están
 //! implementados.
 
-use crate::kernel_services::net_api::netlink::{self, NetlinkProtocol, NetlinkSocketType};
+use crate::kernel_services::net_api::netlink::NetlinkProtocol;
 use crate::kernel_services::net_api::unix::{self, UnixAddr, UnixSocketType};
 use crate::kernel_services::net_api::{IcmpKind, Ipv4Addr};
 use abi_linux::Errno;
@@ -70,24 +70,37 @@ use abi_linux::caps::{CAP_NET_ADMIN, CAP_NET_RAW, CAP_SETGID, CAP_SETUID, CAP_SY
 use abi_linux::structs::{Timespec, Timeval, Ucred};
 use kernel_core::KernelError;
 
-use crate::kernel_services::net::cmsg;
+use crate::kernel_services::net::ShutdownHow;
 use crate::kernel_services::net::rights::{deliver_rights, intake_rights};
 use crate::kernel_services::net::{
-    IFNAMSIZ, NetSocket, NetlinkSocket, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_BINDTODEVICE,
-    SO_DETACH_FILTER, SO_DOMAIN, SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PRIORITY, SO_PROTOCOL,
-    SO_RCVBUFFORCE, SO_SNDBUFFORCE, SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TYPE,
-    SOCKOPT_INT_LEN, SOCKOPT_TIMEVAL_LEN, SOL_SOCKET, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
-    TimestampState,
+    DeviceName, NetSocket, NetlinkSocket, SockOptions, SocketOption, SocketOptionKind,
+    SocketOptionValue, TCP_MAX_BACKLOG, TimestampState,
 };
 
+use self::netlink_uapi::{
+    KOBJECT_UEVENT_GROUPS, NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP,
+    NETLINK_LIST_MEMBERSHIPS, SOL_NETLINK, option_from_linux, protocol_from_linux,
+    protocol_to_linux, socket_type_from_linux, socket_type_to_linux,
+};
+use self::sockopt_uapi::{
+    IFNAMSIZ, IPPROTO_TCP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER,
+    SO_DOMAIN, SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PROTOCOL, SO_TYPE, SOCKOPT_INT_LEN,
+    SOCKOPT_TIMEVAL_LEN, SOL_SOCKET,
+};
 use super::user::{read_user, user_slice, user_slice_mut, write_user};
+
+mod cmsg;
+mod netlink;
+pub(crate) mod netlink_uapi;
+mod sockopt_uapi;
+mod unix_addr;
 
 /// `AF_INET`.
 const AF_INET: u16 = 2;
 /// `AF_UNIX`.
-const AF_UNIX: u16 = unix::AF_UNIX;
+const AF_UNIX: u16 = unix_addr::AF_UNIX;
 /// `AF_NETLINK`.
-const AF_NETLINK: u16 = netlink::AF_NETLINK;
+const AF_NETLINK: u16 = netlink_uapi::AF_NETLINK;
 /// `SOCK_STREAM`.
 const SOCK_STREAM: u64 = 1;
 /// `SOCK_DGRAM`.
@@ -97,7 +110,7 @@ const SOCK_RAW: u64 = 3;
 /// `SOCK_SEQPACKET`.
 const SOCK_SEQPACKET: u64 = 5;
 /// `sizeof(struct sockaddr_nl)`.
-const SOCKADDR_NL_LEN: usize = netlink::SOCKADDR_NL_LEN;
+const SOCKADDR_NL_LEN: usize = netlink_uapi::SOCKADDR_NL_LEN;
 /// La misma longitud como argumento `socklen`.
 const SOCKADDR_NL_SIZE: u64 = SOCKADDR_NL_LEN as u64;
 /// `SOCK_CLOEXEC` in the `type` argument.
@@ -106,8 +119,6 @@ const SOCK_CLOEXEC: u64 = 0x0008_0000;
 const SOCK_NONBLOCK: u64 = 0x0000_0800;
 /// Bits of `type` that select the socket semantics.
 const SOCK_TYPE_MASK: u64 = !(SOCK_CLOEXEC | SOCK_NONBLOCK);
-/// `IPPROTO_TCP`.
-const IPPROTO_TCP: u64 = 6;
 /// `IPPROTO_ICMP`.
 const IPPROTO_ICMP: u64 = 1;
 /// `IPPROTO_UDP`.
@@ -159,29 +170,6 @@ const MAX_CONTROL_LEN: u64 = i32::MAX as u64;
 const SOCK_FPROG_LEN: usize = 16;
 /// Linux `BPF_MAXINSNS` bound for accepted classic filter programs.
 const BPF_MAX_INSNS: usize = 4096;
-/// `SOL_NETLINK` option level.
-const SOL_NETLINK: u64 = 270;
-/// `NETLINK_ADD_MEMBERSHIP`.
-const NETLINK_ADD_MEMBERSHIP: u64 = 1;
-/// `NETLINK_DROP_MEMBERSHIP`.
-const NETLINK_DROP_MEMBERSHIP: u64 = 2;
-/// `NETLINK_PKTINFO`.
-const NETLINK_PKTINFO: u64 = 3;
-/// `NETLINK_BROADCAST_ERROR`.
-const NETLINK_BROADCAST_ERROR: u64 = 4;
-/// `NETLINK_NO_ENOBUFS`.
-const NETLINK_NO_ENOBUFS: u64 = 5;
-/// `NETLINK_LISTEN_ALL_NSID`.
-const NETLINK_LISTEN_ALL_NSID: u64 = 8;
-/// `NETLINK_LIST_MEMBERSHIPS`.
-const NETLINK_LIST_MEMBERSHIPS: u64 = 9;
-/// `NETLINK_CAP_ACK`.
-const NETLINK_CAP_ACK: u64 = 10;
-/// `NETLINK_EXT_ACK`.
-const NETLINK_EXT_ACK: u64 = 11;
-/// `NETLINK_GET_STRICT_CHK`.
-const NETLINK_GET_STRICT_CHK: u64 = 12;
-
 /// Resuelve el slot de descriptores del proceso actual.
 ///
 /// Los hilos comparten la tabla de su líder de grupo; los tests de host y el
@@ -263,7 +251,7 @@ fn sockaddr_family(ptr: u64, len: u64) -> Result<u16, Errno> {
 ///
 /// Linux rejects lengths at or below `offsetof(sun_path)` (2) and above
 /// `sizeof(struct sockaddr_un)` (110). The bytes are copied once and decoded
-/// by [`crate::kernel_services::net_api::unix::decode_addr`], which accepts pathnames with or
+/// by the Linux wire codec in [`unix_addr`], which accepts pathnames with or
 /// without a trailing NUL (using all supplied `sun_path` bytes in the latter
 /// case).
 fn parse_unix_sockaddr(ptr: u64, len: u64) -> Result<UnixAddr, Errno> {
@@ -273,11 +261,11 @@ fn parse_unix_sockaddr(ptr: u64, len: u64) -> Result<UnixAddr, Errno> {
     let Ok(len) = usize::try_from(len) else {
         return Err(Errno::EINVAL);
     };
-    if len <= 2 || len > unix::SOCKADDR_UN_LEN {
+    if len <= 2 || len > unix_addr::SOCKADDR_UN_LEN {
         return Err(Errno::EINVAL);
     }
     let bytes = user_slice(ptr, len).ok_or(Errno::EFAULT)?;
-    unix::decode_addr(bytes).map_err(KernelError::as_errno)
+    unix_addr::decode_addr(bytes)
 }
 
 /// Decode a `sockaddr_nl` from user memory.
@@ -293,7 +281,7 @@ fn parse_sockaddr_nl(ptr: u64, len: u64) -> Result<(u32, u32), Errno> {
         return Err(Errno::EFAULT);
     }
     let bytes = user_slice(ptr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
-    netlink::decode_sockaddr_nl(bytes).map_err(KernelError::as_errno)
+    netlink_uapi::decode_sockaddr_nl(bytes)
 }
 
 /// Decode an `AF_INET`, `AF_UNIX` or `AF_NETLINK` address.
@@ -328,7 +316,7 @@ fn prepare_unix_sockaddr_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> R
     if capacity < 2 {
         return Err(Errno::EINVAL);
     }
-    let capacity = (capacity as usize).min(unix::SOCKADDR_UN_LEN);
+    let capacity = (capacity as usize).min(unix_addr::SOCKADDR_UN_LEN);
     if user_slice_mut(addr, capacity).is_none() {
         return Err(Errno::EFAULT);
     }
@@ -341,8 +329,8 @@ fn store_unix_sockaddr(addr: u64, addrlen_ptr: u64, name: Option<&UnixAddr>) -> 
         return Ok(());
     }
     let capacity: u32 = read_user(addrlen_ptr)?;
-    let capacity = (capacity as usize).min(unix::SOCKADDR_UN_LEN);
-    let (bytes, len) = unix::encode_addr(name);
+    let capacity = (capacity as usize).min(unix_addr::SOCKADDR_UN_LEN);
+    let (bytes, len) = unix_addr::encode_addr(name);
     let written = len.min(capacity);
     if written == 0 {
         return Err(Errno::EINVAL);
@@ -425,7 +413,7 @@ fn store_sockaddr_nl(addr: u64, addrlen_ptr: u64, pid: u32, groups: u32) -> Resu
     if addr == 0 {
         return Ok(());
     }
-    let bytes = netlink::encode_sockaddr_nl(pid, groups);
+    let bytes = netlink_uapi::encode_sockaddr_nl(pid, groups);
     let buffer = user_slice_mut(addr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
     buffer.copy_from_slice(&bytes);
     if write_user(addrlen_ptr, SOCKADDR_NL_SIZE as u32) != 0 {
@@ -586,7 +574,7 @@ fn append_timestamp_cmsgs(
 ) {
     if state.enabled {
         if state.nanosecond {
-            let cmsg_type = if state.new_abi {
+            let cmsg_type = if state.wide_time {
                 cmsg::SCM_TIMESTAMPNS_NEW
             } else {
                 cmsg::SCM_TIMESTAMPNS_OLD
@@ -597,7 +585,7 @@ fn append_timestamp_cmsgs(
                 &cmsg::encode_timespec(now.tv_sec, now.tv_nsec),
             );
         } else {
-            let cmsg_type = if state.new_abi {
+            let cmsg_type = if state.wide_time {
                 cmsg::SCM_TIMESTAMP_NEW
             } else {
                 cmsg::SCM_TIMESTAMP_OLD
@@ -609,10 +597,10 @@ fn append_timestamp_cmsgs(
             );
         }
     }
-    let need_flags = crate::kernel_services::net::SOF_TIMESTAMPING_RX_SOFTWARE
-        | crate::kernel_services::net::SOF_TIMESTAMPING_SOFTWARE;
-    if state.timestamping_flags & need_flags == need_flags {
-        let cmsg_type = if state.new_abi {
+    let need_flags =
+        sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE | sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE;
+    if state.timestamping_flags.bits() & need_flags == need_flags {
+        let cmsg_type = if state.wide_time {
             cmsg::SCM_TIMESTAMPING_NEW
         } else {
             cmsg::SCM_TIMESTAMPING_OLD
@@ -758,20 +746,6 @@ fn recv_flags(flags: u64) -> Result<(bool, bool), Errno> {
     Ok((flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0))
 }
 
-/// Decode the supported boolean `SOL_NETLINK` options.
-fn is_netlink_bool_option(optname: u64) -> bool {
-    matches!(
-        optname,
-        NETLINK_PKTINFO
-            | NETLINK_BROADCAST_ERROR
-            | NETLINK_NO_ENOBUFS
-            | NETLINK_LISTEN_ALL_NSID
-            | NETLINK_CAP_ACK
-            | NETLINK_EXT_ACK
-            | NETLINK_GET_STRICT_CHK
-    )
-}
-
 /// Validate `accept4` flags and return `(cloexec, nonblock)`.
 ///
 /// Only `SOCK_CLOEXEC` and `SOCK_NONBLOCK` are defined for the new descriptor.
@@ -813,6 +787,8 @@ fn listen_backlog(backlog: u64) -> usize {
 /// `NETLINK_KOBJECT_UEVENT` (15); other protocols are `EPROTONOSUPPORT` and
 /// other types `ESOCKTNOSUPPORT`.
 pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
+    netlink_uapi::install();
+    unix_addr::install_encoder();
     let sock_type = kind & SOCK_TYPE_MASK;
     let cloexec = kind & SOCK_CLOEXEC != 0;
     let nonblock = kind & SOCK_NONBLOCK != 0;
@@ -893,13 +869,11 @@ pub(super) fn sys_socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             let Ok(raw_protocol) = u32::try_from(protocol) else {
                 return Errno::EPROTONOSUPPORT.as_i64();
             };
-            let Some(protocol) = NetlinkProtocol::from_raw(raw_protocol) else {
+            let Some(protocol) = protocol_from_linux(raw_protocol) else {
                 return Errno::EPROTONOSUPPORT.as_i64();
             };
-            let socket_type = match sock_type {
-                SOCK_RAW => NetlinkSocketType::Raw,
-                SOCK_DGRAM => NetlinkSocketType::Datagram,
-                _ => return Errno::ESOCKTNOSUPPORT.as_i64(),
+            let Some(socket_type) = socket_type_from_linux(sock_type) else {
+                return Errno::ESOCKTNOSUPPORT.as_i64();
             };
             let socket = NetlinkSocket::new(protocol, socket_type);
             socket.set_nonblock(nonblock);
@@ -952,6 +926,11 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i64 {
             UnixAddr::Abstract(_) => socket.bind(address),
         },
         (NetSocket::Netlink(socket), SocketAddress::Netlink { pid, groups }) => {
+            if matches!(socket.protocol(), NetlinkProtocol::DeviceEvents)
+                && groups & !KOBJECT_UEVENT_GROUPS != 0
+            {
+                return Errno::EINVAL.as_i64();
+            }
             socket.bind(pid, groups)
         }
         _ => return Errno::EINVAL.as_i64(),
@@ -1002,6 +981,7 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i64 {
 /// validated and discarded; a non-zero group mask is `EPERM`. The user buffer
 /// is validated once for every socket type.
 pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64) -> i64 {
+    netlink_uapi::install();
     if let Err(errno) = send_flags(flags) {
         return errno.as_i64();
     }
@@ -1346,27 +1326,28 @@ pub(super) fn sys_recvfrom(
     }
 }
 
-/// Answers one `getsockopt` option.
+/// Answers one stored `getsockopt` option.
 ///
 /// The informational `SOL_SOCKET` options keep their historical values and
-/// never touch the stored options. Everything else is resolved by
+/// never touch the stored options. Everything else is translated from Linux
+/// `(level, optname)` to a neutral [`SocketOption`] and resolved by
 /// [`NetSocket::get_option`], which reports `ENOPROTOOPT` for unknown or
-/// protocol-mismatched level/option pairs.
+/// protocol-mismatched pairs.
 fn socket_option_value(
     socket: &NetSocket,
     level: u64,
     optname: u64,
-) -> Result<SockOptValue, Errno> {
+) -> Result<SocketOptionValue, Errno> {
     if level == SOL_SOCKET {
         match optname {
             SO_ERROR => {
                 let error = socket
                     .take_error()
                     .map_or(0, |error| Errno::from(error).as_i32());
-                return Ok(SockOptValue::Int(error));
+                return Ok(SocketOptionValue::Integer(error));
             }
             SO_TYPE => {
-                return Ok(SockOptValue::Int(match socket {
+                return Ok(SocketOptionValue::Integer(match socket {
                     NetSocket::Udp(_) => SOCK_DGRAM as i32,
                     NetSocket::Icmp(socket) => match socket.kind() {
                         IcmpKind::Datagram => SOCK_DGRAM as i32,
@@ -1378,11 +1359,11 @@ fn socket_option_value(
                         UnixSocketType::Stream => SOCK_STREAM as i32,
                         UnixSocketType::Seqpacket => SOCK_SEQPACKET as i32,
                     },
-                    NetSocket::Netlink(socket) => socket.socket_type().raw() as i32,
+                    NetSocket::Netlink(socket) => socket_type_to_linux(socket.socket_type()),
                 }));
             }
             SO_DOMAIN => {
-                return Ok(SockOptValue::Int(match socket {
+                return Ok(SocketOptionValue::Integer(match socket {
                     NetSocket::Unix(_) => i32::from(AF_UNIX),
                     NetSocket::Netlink(_) => i32::from(AF_NETLINK),
                     NetSocket::Udp(_) | NetSocket::Icmp(_) | NetSocket::Tcp(_) => {
@@ -1391,40 +1372,43 @@ fn socket_option_value(
                 }));
             }
             SO_PROTOCOL => {
-                return Ok(SockOptValue::Int(match socket {
+                return Ok(SocketOptionValue::Integer(match socket {
                     NetSocket::Udp(_) => IPPROTO_UDP as i32,
                     NetSocket::Icmp(_) => IPPROTO_ICMP as i32,
                     NetSocket::Tcp(_) => IPPROTO_TCP as i32,
                     NetSocket::Unix(_) => 0,
-                    NetSocket::Netlink(socket) => socket.protocol().raw() as i32,
+                    NetSocket::Netlink(socket) => protocol_to_linux(socket.protocol()) as i32,
                 }));
             }
             SO_ACCEPTCONN => {
-                return Ok(SockOptValue::Int(i32::from(socket.is_listening())));
+                return Ok(SocketOptionValue::Integer(i32::from(socket.is_listening())));
             }
             SO_PEERCRED => {
                 let Some(peer) = socket.peer_cred() else {
                     return Err(Errno::ENOPROTOOPT);
                 };
-                return Ok(SockOptValue::PeerCredentials(peer));
+                return Ok(SocketOptionValue::PeerCredentials(peer));
             }
             _ => {}
         }
     }
-    socket.get_option(level, optname).map_err(Errno::from)
+    let is_tcp = matches!(socket, NetSocket::Tcp(_));
+    let option = sockopt_uapi::decode(level, optname, is_tcp).map_err(Errno::from)?;
+    socket.get_option(option).map_err(Errno::from)
 }
 
 /// `setsockopt(fd, level, optname, optval, optlen)` for the common
 /// `SOL_SOCKET`, `IPPROTO_IP`/`IP_TOS` and `IPPROTO_TCP`/`TCP_NODELAY`
 /// knobs.
 ///
-/// The option is resolved before user memory is touched, so an unknown
+/// The Linux option is translated to a neutral [`SocketOption`] and its
+/// expected payload kind before user memory is touched, so an unknown
 /// level/option reports `ENOPROTOOPT` even with a bad value pointer. A known
-/// option needs `optlen` bytes at `optval` (`4` for integer options, `16` for
-/// `struct timeval`); a shorter length is `EINVAL` and an invalid pointer is
-/// `EFAULT`. Values are stored per socket for [`sys_getsockopt`]; buffer
-/// sizes and timeouts are hints and do not change queue or blocking behavior
-/// yet. A non-socket descriptor is `ENOTSOCK`.
+/// option needs the payload size for its neutral kind; a shorter length is
+/// `EINVAL` and an invalid pointer is `EFAULT`. Values are stored per socket
+/// for [`sys_getsockopt`]; buffer sizes and timeouts are hints and do not
+/// change queue or blocking behavior yet. A non-socket descriptor is
+/// `ENOTSOCK`.
 pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u64) -> i64 {
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
@@ -1443,14 +1427,20 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
                 Ok(_) => return Errno::EINVAL.as_i64(),
                 Err(errno) => return errno.as_i64(),
             };
+            if matches!(netlink.protocol(), NetlinkProtocol::DeviceEvents) {
+                let bit = 1u32.checked_shl(group - 1).unwrap_or(0);
+                if bit == 0 || bit & !KOBJECT_UEVENT_GROUPS != 0 {
+                    return Errno::EINVAL.as_i64();
+                }
+            }
             return match netlink.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             };
         }
-        if !is_netlink_bool_option(optname) {
+        let Some(option) = option_from_linux(optname) else {
             return Errno::ENOPROTOOPT.as_i64();
-        }
+        };
         if optlen < 4 {
             return Errno::EINVAL.as_i64();
         }
@@ -1458,7 +1448,7 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             Ok(value) => value != 0,
             Err(errno) => return errno.as_i64(),
         };
-        return match netlink.set_netlink_option(optname as u32, value) {
+        return match netlink.set_message_option(option, value) {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
         };
@@ -1497,9 +1487,14 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
                 return Errno::ENODEV.as_i64();
             }
         }
-        let mut device = [0u8; IFNAMSIZ];
-        device[..len].copy_from_slice(&bytes[..len]);
-        return match socket.set_option(level, optname, SockOptValue::Device(device, len as u8)) {
+        let device = match DeviceName::from_bytes(&bytes[..len]) {
+            Ok(device) => device,
+            Err(error) => return error.as_errno().as_i64(),
+        };
+        return match socket.set_option(
+            SocketOption::BindToDevice,
+            SocketOptionValue::Device(device),
+        ) {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
         };
@@ -1514,18 +1509,44 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         return 0;
     }
     let is_tcp = matches!(&*socket, NetSocket::Tcp(_));
-    let expected = match SockOptions::set_len(level, optname, is_tcp) {
-        Ok(expected) => expected,
+    let option = match sockopt_uapi::decode(level, optname, is_tcp) {
+        Ok(option) => option,
         Err(error) => return error.as_errno().as_i64(),
     };
+    let kind = match SockOptions::set_kind(option, is_tcp) {
+        Ok(kind) => kind,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let expected = sockopt_uapi::minimum_set_len(kind);
     if optlen < u64::from(expected) {
         return Errno::EINVAL.as_i64();
     }
-    let value =
-        if level == SOL_SOCKET && matches!(optname, SO_TIMESTAMPING_OLD | SO_TIMESTAMPING_NEW) {
+    let value = match kind {
+        SocketOptionKind::Flag | SocketOptionKind::Integer => match read_user::<i32>(optval) {
+            Ok(value) => {
+                if kind == SocketOptionKind::Flag {
+                    SocketOptionValue::Flag(value != 0)
+                } else {
+                    SocketOptionValue::Integer(value)
+                }
+            }
+            Err(errno) => return errno.as_i64(),
+        },
+        SocketOptionKind::Timeout => match read_user::<Timeval>(optval) {
+            Ok(timeout) => match sockopt_uapi::timeout_from_timeval(timeout) {
+                Ok(timeout) => SocketOptionValue::Timeout(timeout),
+                Err(_) => return Errno::EINVAL.as_i64(),
+            },
+            Err(errno) => return errno.as_i64(),
+        },
+        SocketOptionKind::Timestamping => {
             let flags = match read_user::<i32>(optval) {
                 Ok(flags) => flags,
                 Err(errno) => return errno.as_i64(),
+            };
+            let flags = match sockopt_uapi::validate_timestamping(flags) {
+                Ok(flags) => flags,
+                Err(error) => return error.as_errno().as_i64(),
             };
             let bind_phc = if optlen == 8 {
                 let ptr = match optval.checked_add(4) {
@@ -1539,27 +1560,19 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             } else {
                 0
             };
-            SockOptValue::Timestamping { flags, bind_phc }
-        } else if expected == SOCKOPT_TIMEVAL_LEN {
-            match read_user::<Timeval>(optval) {
-                Ok(timeout) => SockOptValue::Timeval(timeout),
-                Err(errno) => return errno.as_i64(),
-            }
-        } else {
-            match read_user::<i32>(optval) {
-                Ok(value) => SockOptValue::Int(value),
-                Err(errno) => return errno.as_i64(),
-            }
-        };
-    if level == SOL_SOCKET
-        && matches!(optname, SO_RCVBUFFORCE | SO_SNDBUFFORCE)
-        && !socket_admin_allowed()
+            SocketOptionValue::Timestamping { flags, bind_phc }
+        }
+        SocketOptionKind::Device => return Errno::EINVAL.as_i64(),
+    };
+    if matches!(
+        option,
+        SocketOption::ReceiveBufferForce | SocketOption::SendBufferForce
+    ) && !socket_admin_allowed()
     {
         return Errno::EPERM.as_i64();
     }
-    if level == SOL_SOCKET
-        && optname == SO_PRIORITY
-        && let SockOptValue::Int(priority) = value
+    if option == SocketOption::Priority
+        && let SocketOptionValue::Integer(priority) = value
     {
         if priority < 0 {
             return Errno::EINVAL.as_i64();
@@ -1568,7 +1581,7 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             return Errno::EPERM.as_i64();
         }
     }
-    match socket.set_option(level, optname, value) {
+    match socket.set_option(option, value) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -1622,10 +1635,10 @@ fn get_peer_groups(socket: &NetSocket, optval: u64, optlen: u64) -> i64 {
 /// `getsockopt(fd, level, optname, optval, optlen)` for the stored options
 /// and the `SOL_SOCKET` queries used by plain HTTP clients.
 ///
-/// The option is resolved before user memory is touched, so an unknown option
-/// reports `ENOPROTOOPT` even with a null output buffer. For a supported
-/// option, `optlen` must point to a readable `socklen_t` of at least the
-/// option size (four bytes or one `struct timeval`); exactly that many bytes
+/// The Linux option is translated to a neutral [`SocketOption`] before user
+/// memory is touched, so an unknown option reports `ENOPROTOOPT` even with a
+/// null output buffer. For a supported option, `optlen` must point to a
+/// readable `socklen_t` of at least the option size; exactly that many bytes
 /// are written to `optval` and back to `optlen`, even when the caller supplied
 /// a larger buffer. A non-socket descriptor is `ENOTSOCK`.
 pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u64) -> i64 {
@@ -1658,10 +1671,10 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             }
             return 0;
         }
-        if !is_netlink_bool_option(optname) {
+        let Some(option) = option_from_linux(optname) else {
             return Errno::ENOPROTOOPT.as_i64();
-        }
-        let value = match netlink.netlink_option(optname as u32) {
+        };
+        let value = match netlink.message_option(option) {
             Ok(value) => i32::from(value),
             Err(error) => return error.as_errno().as_i64(),
         };
@@ -1687,7 +1700,13 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         Ok(value) => value,
         Err(errno) => return errno.as_i64(),
     };
-    let size = value.size();
+    let size = match value {
+        SocketOptionValue::Flag(_) | SocketOptionValue::Integer(_) => SOCKOPT_INT_LEN,
+        SocketOptionValue::Timestamping { .. } => sockopt_uapi::SOCKOPT_TIMESTAMPING_LEN,
+        SocketOptionValue::Timeout(_) => SOCKOPT_TIMEVAL_LEN,
+        SocketOptionValue::PeerCredentials(_) => core::mem::size_of::<Ucred>() as u32,
+        SocketOptionValue::Device(device) => (device.len() as u32) + 1,
+    };
     let capacity: u32 = match read_user(optlen) {
         Ok(capacity) => capacity,
         Err(errno) => return errno.as_i64(),
@@ -1696,16 +1715,21 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         return Errno::EINVAL.as_i64();
     }
     let written = match value {
-        SockOptValue::Int(value) => write_user(optval, value),
-        SockOptValue::Timestamping { flags, bind_phc } => write_user(optval, [flags, bind_phc]),
-        SockOptValue::Timeval(timeout) => write_user(optval, timeout),
-        SockOptValue::PeerCredentials(creds) => write_user(optval, creds),
-        SockOptValue::Device(bytes, len) => {
-            let len = usize::from(len);
+        SocketOptionValue::Flag(value) => write_user(optval, i32::from(value)),
+        SocketOptionValue::Integer(value) => write_user(optval, value),
+        SocketOptionValue::Timestamping { flags, bind_phc } => {
+            write_user(optval, [flags.bits() as i32, bind_phc])
+        }
+        SocketOptionValue::Timeout(timeout) => {
+            write_user(optval, sockopt_uapi::timeout_to_timeval(timeout))
+        }
+        SocketOptionValue::PeerCredentials(creds) => write_user(optval, creds),
+        SocketOptionValue::Device(device) => {
+            let len = device.len();
             let Some(destination) = user_slice_mut(optval, len + 1) else {
                 return Errno::EFAULT.as_i64();
             };
-            destination[..len].copy_from_slice(&bytes[..len]);
+            destination[..len].copy_from_slice(device.as_bytes());
             destination[len] = 0;
             0
         }
@@ -1722,9 +1746,12 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
 /// `shutdown(fd, how)`: TCP and UNIX streams close a direction; UDP and
 /// netlink are no-ops, as in the current IP stack.
 pub(super) fn sys_shutdown(fd: u64, how: u64) -> i64 {
-    if how > 2 {
-        return Errno::EINVAL.as_i64();
-    }
+    let how = match how {
+        0 => ShutdownHow::Read,
+        1 => ShutdownHow::Write,
+        2 => ShutdownHow::Both,
+        _ => return Errno::EINVAL.as_i64(),
+    };
     let socket = match socket_for(fd) {
         Ok(socket) => socket,
         Err(errno) => return errno.as_i64(),
@@ -1948,6 +1975,7 @@ fn unix_send_errno(error: KernelError, dest: Option<&UnixAddr>) -> Errno {
 /// permission checks and uses the unicast/multicast path. Other families
 /// remain `EOPNOTSUPP`.
 pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
+    netlink_uapi::install();
     if let Err(errno) = send_flags(flags) {
         return errno.as_i64();
     }
@@ -1970,7 +1998,7 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
     match socket {
         NetSocket::Unix(unix) => {
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
-                Ok(control) => control,
+                Ok(control) => control.into_aux(),
                 Err(errno) => return errno.as_i64(),
             };
             let sender = current_netlink_credentials();
@@ -2075,7 +2103,7 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 }
             };
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
-                Ok(control) => control,
+                Ok(control) => control.into_aux(),
                 Err(errno) => return errno.as_i64(),
             };
             if !control.rights.is_empty() {
@@ -2103,7 +2131,7 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 }
             };
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
-                Ok(control) => control,
+                Ok(control) => control.into_aux(),
                 Err(errno) => return errno.as_i64(),
             };
             if !control.rights.is_empty() {
@@ -2137,7 +2165,7 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 return Errno::EISCONN.as_i64();
             }
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
-                Ok(control) => control,
+                Ok(control) => control.into_aux(),
                 Err(errno) => return errno.as_i64(),
             };
             if !control.rights.is_empty() || control.credentials.is_some() {
@@ -2172,7 +2200,7 @@ fn sendmsg_with_socket(socket: &NetSocket, msg: u64) -> i64 {
                 }
             };
             let control = match parse_user_send_control(header.control_ptr, header.control_len) {
-                Ok(control) => control,
+                Ok(control) => control.into_aux(),
                 Err(errno) => return errno.as_i64(),
             };
             if !control.rights.is_empty() || control.credentials.is_some() {
@@ -2295,9 +2323,9 @@ fn store_recvmsg_unix_name(
         }
         return Ok(());
     }
-    let (bytes, actual) = unix::encode_addr(source);
+    let (bytes, actual) = unix_addr::encode_addr(source);
     let capacity = name_len as usize;
-    let written = actual.min(capacity).min(unix::SOCKADDR_UN_LEN);
+    let written = actual.min(capacity).min(unix_addr::SOCKADDR_UN_LEN);
     let destination = user_slice_mut(name_ptr, written).ok_or(Errno::EFAULT)?;
     destination.copy_from_slice(&bytes[..written]);
     if write_user(msg + MSGHDR_NAMELEN, written as u32) != 0 {
@@ -2375,9 +2403,11 @@ fn write_recvmsg_control(control_msg: RecvmsgControl<'_>) -> Result<(), Errno> {
     if let Some(creds) = creds {
         writer.put_credentials(creds);
     }
-    let need_flags = crate::kernel_services::net::SOF_TIMESTAMPING_RX_SOFTWARE
-        | crate::kernel_services::net::SOF_TIMESTAMPING_SOFTWARE;
-    if timestamp_state.enabled || timestamp_state.timestamping_flags & need_flags == need_flags {
+    let need_flags =
+        sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE | sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE;
+    if timestamp_state.enabled
+        || timestamp_state.timestamping_flags.bits() & need_flags == need_flags
+    {
         append_timestamp_cmsgs(&mut writer, timestamp_state, receive_timestamp_now());
     }
     if let Some(group) = pktinfo_group {
@@ -2503,8 +2533,10 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
             };
             if name_ptr != 0 {
                 if name_len >= SOCKADDR_NL_SIZE as u32 {
-                    let bytes =
-                        netlink::encode_sockaddr_nl(received.source_pid, received.source_groups);
+                    let bytes = netlink_uapi::encode_sockaddr_nl(
+                        received.source_pid,
+                        received.source_groups,
+                    );
                     let Some(destination) = user_slice_mut(name_ptr, SOCKADDR_NL_LEN) else {
                         return Errno::EFAULT.as_i64();
                     };
@@ -2876,6 +2908,9 @@ mod vector_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod icmp_tests;
 
+#[cfg(test)]
+mod unix_addr_tests;
+
 /// Host integration tests for the `AF_UNIX` syscall surface.
 ///
 /// The generic dispatcher tests in `syscall/tests.rs` predate local sockets;
@@ -2888,17 +2923,18 @@ mod unix_tests {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::sockopt_uapi::*;
+    use super::unix_addr;
     use abi_linux::Errno;
     use abi_linux::syscall::nr;
 
-    use crate::dispatch::dispatch;
-    use crate::kernel_services::fd::{
-        POLLIN, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_poll, fd_read, fd_status_flags,
-        fd_write,
-    };
-    use crate::kernel_services::net::SO_PASSCRED;
-
     use super::*;
+    use crate::dispatch::dispatch;
+    use crate::dispatch::poll::{POLLIN, POLLOUT};
+    use crate::kernel_services::fd::{
+        EpollOp, Interest, Readiness, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_poll,
+        fd_read, fd_status_flags, fd_write,
+    };
 
     const ADDR: usize = 0x0052_0000;
     const PAGE: usize = 0x1000;
@@ -2995,8 +3031,8 @@ mod unix_tests {
 
     /// Encode a `sockaddr_un` at `offset`; returns `(ptr, len)`.
     fn unix_address(page: u64, offset: usize, name: &[u8], abstract_namespace: bool) -> (u64, u32) {
-        let mut bytes = [0u8; unix::SOCKADDR_UN_LEN];
-        bytes[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
+        let mut bytes = [0u8; unix_addr::SOCKADDR_UN_LEN];
+        bytes[0..2].copy_from_slice(&unix_addr::AF_UNIX.to_ne_bytes());
         let length = if abstract_namespace {
             bytes[2] = 0;
             bytes[3..3 + name.len()].copy_from_slice(name);
@@ -3010,7 +3046,7 @@ mod unix_tests {
     }
 
     fn new_socket(kind: u64) -> u64 {
-        let fd = dispatch(nr::SOCKET, u64::from(unix::AF_UNIX), kind, 0, 0, 0, 0);
+        let fd = dispatch(nr::SOCKET, u64::from(unix_addr::AF_UNIX), kind, 0, 0, 0, 0);
         assert!(fd >= 0, "AF_UNIX socket type {kind}: {fd}");
         fd as u64
     }
@@ -3128,11 +3164,15 @@ mod unix_tests {
         let mut buffer = [0u8; 8];
         assert_eq!(fd_read(0, second, &mut buffer).unwrap(), 4);
         assert_eq!(&buffer[..4], b"ping");
-        assert_eq!(fd_poll(0, second, POLLIN), 0);
+        assert_eq!(fd_poll(0, second, Readiness::READABLE), Readiness::NONE);
 
         fd_close(0, first).unwrap();
-        let revents = fd_poll(0, second, POLLIN);
-        assert_ne!(revents & POLLIN, 0, "EOF must be readable: {revents:#x}");
+        let readiness = fd_poll(0, second, Readiness::READABLE);
+        assert!(
+            readiness.contains(Readiness::READABLE),
+            "EOF must be readable: {}",
+            readiness.bits()
+        );
         assert_eq!(fd_read(0, second, &mut buffer).unwrap(), 0);
         fd_close(0, second).unwrap();
         cleanup();
@@ -3157,7 +3197,7 @@ mod unix_tests {
             KernelError::WouldBlock
         );
         assert_eq!(fd_write(0, first, b"x").unwrap(), 1);
-        assert_eq!(fd_poll(0, second, POLLIN), POLLIN);
+        assert_eq!(fd_poll(0, second, Readiness::READABLE), Readiness::READABLE);
         let mut buffer = [0u8; 1];
         assert_eq!(fd_read(0, second, &mut buffer).unwrap(), 1);
         fd_close(0, first).unwrap();
@@ -3229,9 +3269,9 @@ mod unix_tests {
         crate::kernel_services::fd::fd_epoll_ctl(
             0,
             epfd,
-            crate::kernel_services::fd::EPOLL_CTL_ADD,
+            EpollOp::Add,
             second,
-            POLLIN as u32,
+            Interest::READABLE,
             0x42,
         )
         .unwrap();
@@ -3241,7 +3281,7 @@ mod unix_tests {
         fd_write(0, first, b"x").unwrap();
         let ready = crate::kernel_services::fd::epoll_collect(0, &state, 8);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].0 & POLLIN as u32, POLLIN as u32);
+        assert_eq!(ready[0].0, Readiness::READABLE);
         assert_eq!(ready[0].1, 0x42);
 
         let mut buffer = [0u8; 1];
@@ -3249,7 +3289,7 @@ mod unix_tests {
         fd_close(0, first).unwrap();
         let ready = crate::kernel_services::fd::epoll_collect(0, &state, 8);
         assert_eq!(ready.len(), 1);
-        assert_ne!(ready[0].0 & POLLIN as u32, 0, "EOF wakes epoll");
+        assert!(ready[0].0.contains(Readiness::READABLE), "EOF wakes epoll");
         assert_eq!(fd_read(0, second, &mut buffer).unwrap(), 0);
 
         fd_close(0, second).unwrap();
@@ -3431,8 +3471,8 @@ mod unix_tests {
         let socket = new_socket(SOCK_STREAM);
 
         // 108 non-NUL pathname bytes use the full sun_path (Linux accept).
-        let mut long = [b'a'; unix::SOCKADDR_UN_LEN];
-        long[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
+        let mut long = [b'a'; unix_addr::SOCKADDR_UN_LEN];
+        long[0..2].copy_from_slice(&unix_addr::AF_UNIX.to_ne_bytes());
         put(page, SOCKADDR, &long);
         assert_eq!(
             dispatch(nr::BIND, socket, page + SOCKADDR as u64, 110, 0, 0, 0),
@@ -4019,74 +4059,29 @@ mod unix_tests {
         let page = setup();
         let socket = new_socket(SOCK_DGRAM);
 
+        assert_eq!(setsockopt_i32(page, socket, SO_RCVBUF, 65_536), 0);
+        assert_eq!(getsockopt_i32(page, socket, SO_RCVBUF), (0, 131_072, 4));
+        assert_eq!(setsockopt_i32(page, socket, SO_SNDBUF, 1_000), 0);
+        assert_eq!(getsockopt_i32(page, socket, SO_SNDBUF), (0, 4_608, 4));
+        assert_eq!(setsockopt_i32(page, socket, SO_RCVBUF, i32::MAX), 0);
         assert_eq!(
-            setsockopt_i32(page, socket, crate::kernel_services::net::SO_RCVBUF, 65_536),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_RCVBUF),
-            (0, 131_072, 4)
-        );
-        assert_eq!(
-            setsockopt_i32(page, socket, crate::kernel_services::net::SO_SNDBUF, 1_000),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_SNDBUF),
-            (0, 4_608, 4)
-        );
-        assert_eq!(
-            setsockopt_i32(
-                page,
-                socket,
-                crate::kernel_services::net::SO_RCVBUF,
-                i32::MAX
-            ),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_RCVBUF),
+            getsockopt_i32(page, socket, SO_RCVBUF),
             (0, 8 * 1024 * 1024, 4)
         );
+        assert_eq!(setsockopt_i32(page, socket, SO_RCVBUFFORCE, i32::MAX), 0);
         assert_eq!(
-            setsockopt_i32(
-                page,
-                socket,
-                crate::kernel_services::net::SO_RCVBUFFORCE,
-                i32::MAX
-            ),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_RCVBUF),
+            getsockopt_i32(page, socket, SO_RCVBUF),
             (0, (i32::MAX / 2) * 2, 4)
         );
+        assert_eq!(setsockopt_i32(page, socket, SO_SNDBUFFORCE, 70_000), 0);
+        assert_eq!(getsockopt_i32(page, socket, SO_SNDBUF), (0, 140_000, 4));
         assert_eq!(
-            setsockopt_i32(
-                page,
-                socket,
-                crate::kernel_services::net::SO_SNDBUFFORCE,
-                70_000
-            ),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_SNDBUF),
-            (0, 140_000, 4)
-        );
-        assert_eq!(
-            setsockopt_i32(page, socket, crate::kernel_services::net::SO_RCVBUF, -1),
+            setsockopt_i32(page, socket, SO_RCVBUF, -1),
             Errno::EINVAL.as_i64()
         );
 
-        assert_eq!(
-            setsockopt_i32(page, socket, crate::kernel_services::net::SO_PASSPIDFD, 1),
-            0
-        );
-        assert_eq!(
-            getsockopt_i32(page, socket, crate::kernel_services::net::SO_PASSPIDFD),
-            (0, 1, 4)
-        );
+        assert_eq!(setsockopt_i32(page, socket, SO_PASSPIDFD, 1), 0);
+        assert_eq!(getsockopt_i32(page, socket, SO_PASSPIDFD), (0, 1, 4));
 
         // An unconnected AF_UNIX socket reports zero peer credentials.
         put_u32(page, ADDRLEN, 12);
@@ -4095,7 +4090,7 @@ mod unix_tests {
                 nr::GETSOCKOPT,
                 socket,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PEERCRED,
+                SO_PEERCRED,
                 page + DATA as u64,
                 page + ADDRLEN as u64,
                 0,
@@ -4118,7 +4113,7 @@ mod unix_tests {
                 nr::GETSOCKOPT,
                 first,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PEERCRED,
+                SO_PEERCRED,
                 page + DATA as u64,
                 page + ADDRLEN as u64,
                 0,
@@ -4138,7 +4133,7 @@ mod unix_tests {
                 nr::GETSOCKOPT,
                 inet,
                 SOL_SOCKET,
-                crate::kernel_services::net::SO_PEERCRED,
+                SO_PEERCRED,
                 page + DATA as u64,
                 page + ADDRLEN as u64,
                 0,
@@ -4457,7 +4452,7 @@ mod unix_tests {
         );
         assert_eq!(sendmsg_page(client, page, 0), req1.len() as i64);
         fd_close(0, r1).unwrap();
-        assert_eq!(fd_poll(0, server, POLLIN), POLLIN);
+        assert_eq!(fd_poll(0, server, Readiness::READABLE), Readiness::READABLE);
 
         put_iovec(page, 0, page + (PAYLOAD + 512) as u64, 4);
         put_msghdr(
@@ -4808,7 +4803,12 @@ mod unix_tests {
 
             fd_close(0, client).unwrap();
             // Client close makes the accepted stream readable with EOF.
-            assert_eq!(fd_poll(1, accepted, POLLIN) & POLLIN, POLLIN);
+            let readiness = fd_poll(1, accepted, Readiness::READABLE);
+            assert!(
+                readiness.contains(Readiness::READABLE),
+                "EOF must be readable: {}",
+                readiness.bits()
+            );
             assert_eq!(
                 crate::kernel_services::fd::fd_read(1, accepted, &mut buf).unwrap(),
                 0
@@ -4858,11 +4858,7 @@ mod unix_tests {
         const PFD: usize = 3100;
         test_support::set_current(1);
         put(page, PFD, &(client as i32).to_ne_bytes());
-        put(
-            page,
-            PFD + 4,
-            &crate::kernel_services::fd::POLLOUT.to_ne_bytes(),
-        );
+        put(page, PFD + 4, &POLLOUT.to_ne_bytes());
         put(page, PFD + 6, &0i16.to_ne_bytes());
         assert_eq!(dispatch(nr::POLL, page + PFD as u64, 1, 1000, 0, 0, 0), 0);
         assert_eq!(test_support::state(1), Some(TaskState::Blocked));

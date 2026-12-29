@@ -5,8 +5,20 @@
 //! argument constants (`AT_*`, `W*`, `RENAME_*`, standard descriptors) live
 //! here.
 
-pub use kavrion_abi::types::seek;
 pub use kavrion_abi::types::{ClockId, Dev, Gid, Ino, Mode, Off, Pid, Size, Uid};
+
+/// Linux seek reference points.
+///
+/// `SET`, `CUR` and `END` are shared with the neutral VFS contract; `DATA` and
+/// `HOLE` are Linux-only and stay in this layer.
+pub mod seek {
+    pub use kavrion_abi::types::seek::{CUR, END, SET};
+
+    /// Seek to the next data region (`SEEK_DATA`).
+    pub const DATA: i32 = 3;
+    /// Seek to the next hole (`SEEK_HOLE`).
+    pub const HOLE: i32 = 4;
+}
 
 use crate::errno::Result;
 
@@ -57,5 +69,14 @@ mod tests {
         assert_eq!(at::FDCWD, -100);
         assert_eq!(at::EMPTY_PATH, 0x1000);
         assert_eq!(at::SYMLINK_NOFOLLOW, 0x100);
+    }
+
+    #[test]
+    fn seek_constants_keep_neutral_and_linux_values() {
+        assert_eq!(seek::SET, 0);
+        assert_eq!(seek::CUR, 1);
+        assert_eq!(seek::END, 2);
+        assert_eq!(seek::DATA, 3);
+        assert_eq!(seek::HOLE, 4);
     }
 }

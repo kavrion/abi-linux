@@ -15,21 +15,29 @@ del frame de señal (`src/signal_frame.rs`), y contiene el dispatcher Linux
 El contrato sin features depende solo de `kavrion-abi` y no enlaza servicios
 del kernel (`seccomp::abi` es contrato siempre). La feature `kernel-adapter`
 (default del crate) activa `kernel-core` y `kernel-services` (con `pub use
-kernel_services`) y compila `dispatch/` (62 archivos), `signal_frame.rs` y el
-motor seccomp; para userland se usa `default-features = false`. `repos/kernel`
-declara `abi-linux` como dependencia opcional y solo la enlaza con la feature
-`abi-linux` (perfil Arch-compat); su default es native-only. `kernel-user` la
-usa con `default-features = false` (solo contrato). El repo ya incluye el
-paquete base: manifiesto `abi-linux.toml` (schema 1, `default=false`) y
-`PKGBUILD` de `kavrion-abi-linux` (instala
-`/usr/lib/kavrion/abis/abi-linux/manifest.toml`).
+kernel_services`) y compila `dispatch/` (más de 130 archivos `.rs`),
+`linux_entry.rs`, `signal_frame.rs`/`security_uapi/`/`linux_views/` y el motor
+seccomp; la feature `user-runtime` (también default) compila el runtime Linux
+opcional `user_runtime/`. Para consumidores
+de biblioteca/kernel se usa `default-features = false` (o solo
+`kernel-adapter`). `repos/kernel` declara `abi-linux` como dependencia opcional
+con `default-features = false, features = ["kernel-adapter"]` y solo la enlaza
+con la feature `abi-linux` (perfil Arch-compat); su default es native-only.
+`kernel-user` ya no depende de `abi-linux`: el userland nativo KNA-1 vive en
+`repos/user` y el runtime Linux en `abi_linux::user_runtime`. El repo incluye
+el manifiesto `abi-linux.toml` (schema 1, `default=false`; `signed=false`
+pendiente de firma del propietario) y `PKGBUILD` de `kavrion-abi-linux`.
 
 ## Contenido
 
 | Módulo | Qué define |
 |---|---|
-| `lib` | Declara módulos, aplica `no_std`/`forbid(unsafe_code)` fuera de tests, gatea `dispatch`, `signal_frame` y el motor seccomp con `kernel-adapter`, hace `pub use kernel_services` con la feature y reexporta `ErrnoExt`, `Errno`, `Result`, `LinuxPersonality`, `LinuxSyscallHandler`, `CloneArgs`, `Gid`, `Ino`, `Mode`, `Off`, `Pid`, `Size`, `SyscallResult` y `Uid`. |
-| `dispatch` (feature `kernel-adapter`) | Antiguo `kernel/src/syscall/`: handlers de syscalls Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, etc.). Incluye `dispatch/user.rs` como wrapper `Errno` de `kernel_services::user_mem`, adaptadores finos que devuelven `-errno`, `install_result_encoder()` y `install_kernel_hooks()` (result encoder, hooks de política seccomp, `waitid`/`wait4`, signal-wait, signalfd, inotify y signal-frame). |
+| `lib` | Declara módulos, aplica `no_std` y `forbid(unsafe_code)` fuera de tests (salvo los wrappers asm del runtime Linux en bare-metal con `user-runtime`), gatea `dispatch`/`linux_entry`/`signal_frame`/seccomp con `kernel-adapter` y `user_runtime` con `user-runtime`, hace `pub use kernel_services` con `kernel-adapter` y reexporta `ErrnoExt`, `Errno`, `Result`, `LinuxPersonality`, `LinuxSyscallHandler`, `CloneArgs`, `Gid`, `Ino`, `Mode`, `Off`, `Pid`, `Size`, `SyscallResult` y `Uid`. |
+| `linux_entry` (feature `kernel-adapter`) | Instala en `kernel-core` el `SyscallEntryLayout` Linux (`rax`/`rdi,rsi,rdx,r10,r8,r9`/`rax`, `FMASK=0x257fd5`), el hook `int 0x80` con argumentos `rbx`/`rcx`/`rdx`/`rsi`/`rdi`/`rbp` y la política W^X `AllowUser`. | `LINUX_FMASK`, `LINUX_ENTRY_LAYOUT`, `install`, `uninstall`, `dispatch_int80`. |
+| `user_runtime` (feature `user-runtime`) | Runtime Linux opcional movido de `kernel-user`: wrappers `syscall` Linux, E/S de consola y plan de init Linux. | `rt::*`, `io::*`, `init::*`. |
+| `dispatch` (feature `kernel-adapter`) | Antiguo `kernel/src/syscall/`: handlers de syscalls Linux sobre `kernel-services` (`user_mem`, `console_io`, `timer`/`posix`, `poll_support`, `select`, `sysvipc`, `process::{limits,prctl,priority}`, `init`, etc.) y toda la uAPI Linux extraída: red/netlink (`net/{sockopt_uapi,cmsg,unix_addr,netlink_uapi,netlink/**}` y `linux_errno`), input/DRM (`io/{input,drm}`), proceso/exec/rlimit (`process/{rlimit,exec/{linux_elf,auxv}}`, `exec_format`), montajes (`fs/{mount,mount_api}`), consola/termios/ioctls (`io/console`), poll/select (`poll`, `select` con límite 1024 y rutas especiales), SysV IPC (`sysvipc/`), klog y time. Incluye `dispatch/user.rs` como wrapper `Errno` de `kernel_services::user_mem`, adaptadores finos que devuelven `-errno`, `install_result_encoder()` y `install_kernel_hooks()` (result encoder, hooks de política seccomp, exec-formato, `security_uapi`, `waitid`/`wait4`, signal-wait, signalfd, inotify, poll/select, SysV IPC y signal-frame). |
+| `security_uapi` (feature `kernel-adapter`) | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec con hooks `ExecPolicyHook`/`FilePrivilegeReader`/`PrivilegePolicy`. |
+| `linux_views` (feature `kernel-adapter`) | Vistas Linux completas (`proc/`, `sysfs/`, `cgroup2/`, `devfs/`, `devpts/`, `kmsg.rs`, `uapi.rs`) instaladas en los contenedores neutrales de `kernel-fs` con `install()`. |
 | `caps` | `CAP_LAST_CAP=40`, `CAP_*` (0..=40), `LINUX_CAPABILITY_VERSION_1/2/3`, `capability_data_entries`, `CapUserHeader` (8 bytes) y `CapUserData` (12 bytes). |
 | `convert` | `From<KvError> for Errno`, `From<Errno> for KvError`, trait `ErrnoExt { as_errno }` y función `result(KvResult<T>)`. Es el único puente auditado de errores. |
 | `errno` | `Errno` (`repr(i32)` con valores Linux x86_64), `as_i32`, `as_i64`, `from_i32` y `Result<T>`. |
@@ -43,9 +51,9 @@ paquete base: manifiesto `abi-linux.toml` (schema 1, `default=false`) y
 | `signal_frame` (feature `kernel-adapter`) | Codec Linux x86_64 del frame de señal: `rt_sigframe`, `siginfo_t`, `ucontext_t`, `handler_frame`, `sigreturn`, validación canónica ring3 y altstack; `install_signal_frame_hooks()` registra `deliver`/`sigreturn` en `kernel-services`. |
 | `socket` | `Ucred` (alias de `PeerCredentials`, 12 bytes) y `CmsgHdr` (16 bytes) para mensajes de control de sockets. |
 | `statfs` | Magias `*_MAGIC` y bits de `f_flags` en el módulo `st`. |
-| `structs` | Reexporta de `kavrion_abi::types` `Timespec`, `Timeval`, `Rlimit`, `Termios`, `WinSize`, `Itimerspec` e `Itimerval`. Define localmente los layouts Linux movidos desde neutral: `SignalfdSiginfo` (128 bytes), `UtsName` (390), `SigEvent` (64) y `SockaddrIn` (16), además de `Stat` (144 bytes), `OpenHow` (24), `XattrArgs` (16), `IoVec` (16), `PollFd` (8), `Fsid` (8), `Statfs` (120), `SockaddrNl` (12), `SockaddrUn` (110), `StatxTimestamp` (16), `Statx` (256), `EpollEvent` (`repr(C, packed)`, 12), `CloneArgs` (88; `SIZE_VER0=64`, `SIZE_VER1=80`, `SIZE_VER2=88`), `LinuxDirent` (cabecera 18) y `LinuxDirent64` (cabecera 19); reexporta `Ucred`/`CmsgHdr`. |
+| `structs` | Reexporta de `kavrion_abi::types` solo `Timespec`. Define localmente todos los layouts POSIX/Linux movidos desde neutral: `Timeval` (16), `Rlimit` (16), `Itimerval` (32), `Itimerspec` (32), `Termios` (36 bytes), `WinSize` (8), `SignalfdSiginfo` (128 bytes), `UtsName` (390), `SigEvent` (64) y `SockaddrIn` (16), además de `Stat` (144 bytes), `OpenHow` (24), `XattrArgs` (16), `IoVec` (16), `PollFd` (8), `Fsid` (8), `Statfs` (120), `SockaddrNl` (12), `SockaddrUn` (110), `StatxTimestamp` (16), `Statx` (256), `EpollEvent` (`repr(C, packed)`, 12), `CloneArgs` (88; `SIZE_VER0=64`, `SIZE_VER1=80`, `SIZE_VER2=88`), `LinuxDirent` (cabecera 18) y `LinuxDirent64` (cabecera 19); reexporta `Ucred`/`CmsgHdr`. |
 | `syscall` | Números Linux x86_64 `nr::*`, `MAX_NR=466`, módulos `inotify`, `ioprio` (`WHO_*`, `CLASS_*`, `prio_value`/`prio_class`/`prio_data`) y `waitid`. |
-| `time` | Reexporta `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC`, `NSEC_PER_SEC_U64`, `Timespec`, `Timeval`, `Itimerspec`, `Itimerval` desde `kavrion-abi`; añade `tfd::*` y `Timeval::from_micros`. |
+| `time` | Reexporta `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC`, `NSEC_PER_SEC_U64` y `Timespec` desde `kavrion-abi`, y `Timeval`/`Itimerspec`/`Itimerval` desde `structs`; añade `tfd::*`. |
 | `types` | Reexporta los escalares neutrales `Pid`/`Uid`/`Gid`/`Mode`/`Dev`/`Ino`/`Off`/`Size`/`ClockId` y `seek`; define `SyscallResult`, `STDIN/STDOUT/STDERR_FILENO` y los módulos `at`, `wait` y `rename`. |
 
 ## Reglas del contrato
@@ -62,12 +70,12 @@ paquete base: manifiesto `abi-linux.toml` (schema 1, `default=false`) y
 - `convert` es el único puente entre `KvError` y `Errno`. El núcleo devuelve
   errores neutrales; solo el adaptador Linux produce `-errno`.
 - Los tipos compartidos que siguen en `kavrion-abi` (escalares, `Timespec`,
-  `Timeval`, `Rlimit`, `Termios`, `WinSize`, `Itimerval`, `Itimerspec`,
   `PeerCredentials`/`Ucred`, `OpenFlags`/`AccessMode`, xattr, identidad de
-  producto, bits `MOUNT_ATTR_*` y `CLOCK_*`) se reexportan desde
-  `kavrion-abi` para mantener una única identidad de tipo; lo Linux-only
-  permanece en este crate, incluidos `SigEvent`, `SignalfdSiginfo`,
-  `SockaddrIn` y `UtsName` movidos desde neutral.
+  producto, bits `MOUNT_ATTR_*` y `CLOCK_*`) se reexportan desde `kavrion-abi`
+  para mantener una única identidad de tipo; todos los layouts POSIX/Linux de
+  tiempo, terminal, límites y señales (`Timeval`, `Rlimit`, `Itimerval`,
+  `Itimerspec`, `Termios`, `WinSize`, `SigEvent`, `SignalfdSiginfo`,
+  `SockaddrIn` y `UtsName`) están en `structs.rs`.
 - `seccomp::abi` es contrato siempre; `seccomp::engine` y `signal_frame` se
   gatean con `kernel-adapter`. El motor seccomp y el codec de frame están aquí
   (no en `kernel-services`); `dispatch::install_kernel_hooks()` registra los

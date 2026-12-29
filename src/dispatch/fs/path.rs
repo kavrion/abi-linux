@@ -16,8 +16,6 @@ use kernel_core::{KernelError, KernelResult};
 
 use super::super::user::{user_cstr, user_slice_mut};
 
-const MAX_MOUNT_DATA: usize = 4096;
-
 fn pop_path_component(current: &mut String, root: &str) {
     if current == root || current == "/" {
         return;
@@ -401,116 +399,6 @@ pub(crate) fn sys_pivot_root(new_root_ptr: u64, put_old_ptr: u64) -> i64 {
         return error.as_errno().as_i64();
     }
     0
-}
-
-/// `mount(source, target, fstype, flags, data)`: attach or reconfigure mounts.
-///
-/// A null `source` becomes an empty string. A null `fstype` selects the
-/// operation identified by the flags (`MS_BIND`, `MS_MOVE`, `MS_REMOUNT` or
-/// propagation); a null `data` becomes an empty string and any other value is
-/// copied with [`user_cstr`] before [`crate::kernel_services::vfs::mount_with_data`] validates
-/// the target and selects the driver. Returns 0 or `-errno`.
-pub(crate) fn sys_mount(
-    source_ptr: u64,
-    target_ptr: u64,
-    fstype_ptr: u64,
-    flags: u64,
-    data_ptr: u64,
-) -> i64 {
-    let source = if source_ptr == 0 {
-        String::new()
-    } else {
-        match user_cstr(source_ptr, MAX_PATH_LEN) {
-            Ok(source) => source,
-            Err(errno) => return errno.as_i64(),
-        }
-    };
-    let target = match user_cstr(target_ptr, MAX_PATH_LEN) {
-        Ok(target) => target,
-        Err(errno) => return errno.as_i64(),
-    };
-    let fstype = if fstype_ptr == 0 {
-        None
-    } else {
-        match user_cstr(fstype_ptr, MAX_PATH_LEN) {
-            Ok(fstype) => Some(fstype),
-            Err(errno) => return errno.as_i64(),
-        }
-    };
-    let data = if data_ptr == 0 {
-        String::new()
-    } else {
-        match user_cstr(data_ptr, MAX_MOUNT_DATA) {
-            Ok(data) => data,
-            Err(errno) => return errno.as_i64(),
-        }
-    };
-    let Ok(flags) = u32::try_from(flags) else {
-        return Errno::EINVAL.as_i64();
-    };
-    // Target and bind/move sources are paths in the caller's logical root
-    // (chroot + cwd), just like openat and friends. Keep filesystem label /
-    // device sources (for example "tmpfs" or "/dev/vda1") untouched.
-    let target = match resolve_user_path(&target) {
-        Ok(target) => target,
-        Err(errno) => return errno.as_i64(),
-    };
-    const MS_BIND: u32 = 4096;
-    const MS_MOVE: u32 = 8192;
-    let source = if flags & (MS_BIND | MS_MOVE) != 0 && !source.is_empty() {
-        match resolve_user_path(&source) {
-            Ok(source) => source,
-            Err(errno) => return errno.as_i64(),
-        }
-    } else {
-        source
-    };
-    match crate::kernel_services::vfs::mount_with_data(
-        &target,
-        &source,
-        fstype.as_deref(),
-        flags,
-        &data,
-    ) {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
-    }
-}
-
-/// `umount2(target, flags)`: detach the mount at `target`.
-///
-/// The target is resolved in the caller's logical root (chroot + cwd).
-/// `MNT_DETACH` removes the mount and any nested mounts; `MNT_FORCE` is
-/// accepted as a normal unmount and `UMOUNT_NOFOLLOW` disables final symlink
-/// following. Unknown flags are `EINVAL`; the root `/` stays busy.
-pub(crate) fn sys_umount2(target_ptr: u64, flags: u64) -> i64 {
-    const UMOUNT_NOFOLLOW: u32 = 8;
-    let target = match user_cstr(target_ptr, MAX_PATH_LEN) {
-        Ok(target) => target,
-        Err(errno) => return errno.as_i64(),
-    };
-    let Ok(flags) = u32::try_from(flags) else {
-        return Errno::EINVAL.as_i64();
-    };
-    let target = if flags & UMOUNT_NOFOLLOW != 0 {
-        resolve_user_path_nofollow(&target)
-    } else {
-        resolve_user_path(&target)
-    };
-    let target = match target {
-        Ok(target) => target,
-        Err(errno) => return errno.as_i64(),
-    };
-    const MNT_DETACH: u32 = 2;
-    if flags & MNT_DETACH != 0
-        && target == crate::kernel_services::process::current_fs_root().as_str()
-    {
-        return 0;
-    }
-    match crate::kernel_services::vfs::umount_with_flags(&target, flags) {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
-    }
 }
 
 /// `unlink(path)`: remove a file, resolving relative paths against the cwd.

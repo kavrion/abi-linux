@@ -205,17 +205,10 @@ fn sigaltstack_store_query_and_console_default() {
     test_support::set_current(0);
 
     let initial = current_altstack().unwrap();
-    assert_eq!(
-        initial.flags,
-        crate::kernel_services::process::ALTSTACK_SS_DISABLE
-    );
+    assert!(initial.is_disabled());
     assert_eq!((initial.sp, initial.size), (0, 0));
 
-    let stack = crate::kernel_services::process::AltStack {
-        sp: 0x0040_2000,
-        size: 16 * 1024,
-        flags: 0,
-    };
+    let stack = crate::kernel_services::process::AltStack::new(0x0040_2000, 16 * 1024);
     assert_eq!(set_current_altstack(stack), Ok(()));
     assert_eq!(current_altstack(), Ok(stack));
     reset();
@@ -288,8 +281,8 @@ fn signal_and_action_flag_translation_follows_the_linux_contract() {
             | linux::SA_NODEFER
             | linux::SA_RESETHAND,
     );
-    let service_flags = service_action::NO_CLD_STOP
-        | service_action::NO_CLD_WAIT
+    let service_flags = service_action::NO_CHILD_STOP
+        | service_action::NO_CHILD_WAIT
         | service_action::DETAILED_INFO
         | service_action::RESTORER
         | service_action::ON_STACK
@@ -305,4 +298,49 @@ fn signal_and_action_flag_translation_follows_the_linux_contract() {
         linux_flags
     );
     assert_eq!(super::signal::translate_sa_flags(0x80), 0);
+}
+
+#[test]
+fn neutral_signal_origins_map_to_linux_si_codes() {
+    use crate::kernel_services::signals::SignalOrigin;
+    use abi_linux::signal::{SI_QUEUE, SI_TIMER, SI_TKILL, SI_USER};
+
+    assert_eq!(super::signal::linux_si_code(SignalOrigin::User), SI_USER);
+    assert_eq!(super::signal::linux_si_code(SignalOrigin::Timer), SI_TIMER);
+    assert_eq!(
+        super::signal::linux_si_code(SignalOrigin::ThreadDirected),
+        SI_TKILL
+    );
+    assert_eq!(
+        super::signal::linux_si_code(SignalOrigin::Queued(SI_QUEUE)),
+        SI_QUEUE
+    );
+    assert_eq!(super::signal::linux_si_code(SignalOrigin::Queued(-42)), -42);
+
+    let info = crate::kernel_services::process::SignalWaitInfo {
+        signal: crate::kernel_services::signals::TERMINATE,
+        origin: SignalOrigin::Timer,
+        pid: 3,
+        uid: 1000,
+        value: 9,
+    };
+    let record = super::signal::signal_wait_siginfo(info);
+    assert_eq!(
+        i32::from_le_bytes(record[8..12].try_into().unwrap()),
+        SI_TIMER
+    );
+
+    let event = crate::kernel_services::fd::SignalfdEvent {
+        signal: crate::kernel_services::signals::TERMINATE,
+        origin: SignalOrigin::ThreadDirected,
+        pid: 3,
+        uid: 1000,
+        value: 9,
+    };
+    let mut buffer = [0u8; 128];
+    assert!(super::signal::signalfd_event_encode(&event, &mut buffer));
+    assert_eq!(
+        i32::from_le_bytes(buffer[8..12].try_into().unwrap()),
+        SI_TKILL
+    );
 }

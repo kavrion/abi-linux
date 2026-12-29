@@ -8,21 +8,22 @@
 use abi_linux::ErrnoExt;
 use core::mem::size_of;
 
-#[cfg(test)]
-use crate::kernel_services::timer::nanos_to_timeval;
 use crate::kernel_services::timer::{self, nanos_to_timespec};
 pub(crate) use crate::kernel_services::timer::{clock_resolution_ns, monotonic_seconds};
 use abi_linux::Errno;
 use abi_linux::structs::{Itimerspec, Timespec, Timeval};
 use abi_linux::time::{CLOCK_REALTIME, NSEC_PER_SEC, tfd};
-use kernel_core::KernelResult;
 use kernel_core::arch::x86_64::clock;
 
 use super::user::{read_user, user_slice_mut, write_user};
+mod itimer;
 mod posix;
 mod settimeofday;
 mod sleep;
 mod tick;
+
+#[cfg(test)]
+mod conformance;
 
 #[cfg(test)]
 pub(crate) use crate::kernel_services::timer::take_expired_real_timers_at as take_expired_timers_at;
@@ -37,6 +38,9 @@ pub(crate) use tick::tick_deadline_for;
 #[cfg(test)]
 pub(super) use crate::kernel_services::timer::ClockKind;
 pub(super) use crate::kernel_services::timer::{absolute_deadline, clock_kind, clock_now_nanos};
+#[allow(unused_imports)]
+pub(super) use itimer::{nanos_to_timeval, timeval_to_nanos};
+pub(super) use itimer::{sys_alarm, sys_getitimer, sys_setitimer};
 pub(super) use posix::{
     sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime,
 };
@@ -48,37 +52,9 @@ pub(crate) fn timespec_to_nanos(timespec: Timespec) -> Result<u64, Errno> {
     timer::timespec_to_nanos(timespec).map_err(Errno::from)
 }
 
-/// Validate a `timeval` and convert it to nanoseconds.
-#[cfg(test)]
-fn timeval_to_nanos(value: Timeval) -> Result<u64, Errno> {
-    timer::timeval_to_nanos(value).map_err(Errno::from)
-}
-
 /// Compute the current `timespec` for a supported clock.
 pub(super) fn nominal_timespec(clockid: i32) -> Result<Timespec, Errno> {
     timer::nominal_timespec(clockid).map_err(Errno::from)
-}
-
-fn as_i64(result: KernelResult<i64>) -> i64 {
-    match result {
-        Ok(value) => value,
-        Err(error) => error.as_errno().as_i64(),
-    }
-}
-
-/// `getitimer(which, curr)`: report the remaining `ITIMER_REAL` time.
-pub(super) fn sys_getitimer(which: u64, ptr: u64) -> i64 {
-    as_i64(timer::sys_getitimer(which, ptr).map(|()| 0))
-}
-
-/// `setitimer(which, new, old)`: arm, rearm or disarm `ITIMER_REAL`.
-pub(super) fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-    as_i64(timer::sys_setitimer(which, new_ptr, old_ptr).map(|()| 0))
-}
-
-/// `alarm(seconds)`: set the one-shot `ITIMER_REAL` and return previous seconds.
-pub(super) fn sys_alarm(seconds: u64) -> i64 {
-    as_i64(timer::sys_alarm(seconds))
 }
 
 /// `clock_gettime(clockid, buf)`.

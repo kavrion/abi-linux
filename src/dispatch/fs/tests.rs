@@ -363,3 +363,98 @@ fn mount_syscall_mounts_vfat_and_persists_files() {
     let _ = std::fs::remove_dir_all(&dir);
     cleanup();
 }
+
+const LCHMOD_PAGE: usize = 0x006F_0000;
+
+fn map_lchmod_page() -> u64 {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+    }
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+    let current = PAGE.load(Ordering::Relaxed);
+    if current != 0 {
+        return current;
+    }
+    // SAFETY: test-only fixed anonymous mapping in the low user window.
+    let ptr = unsafe {
+        mmap(
+            LCHMOD_PAGE as *mut c_void,
+            0x1000,
+            1 | 2,
+            0x02 | 0x20 | 0x10_0000,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(ptr as isize, -1);
+    PAGE.store(ptr as u64, Ordering::Relaxed);
+    ptr as u64
+}
+
+fn write_page_cstr(page: u64, offset: usize, text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    assert!(offset + bytes.len() < 4096);
+    // SAFETY: offset stays inside the mapped scratch page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (page + offset as u64) as *mut u8,
+            bytes.len(),
+        );
+        *((page + (offset + bytes.len()) as u64) as *mut u8) = 0;
+    }
+    page + offset as u64
+}
+
+#[test]
+fn fchmodat2_nofollow_rejects_symlinks_and_updates_regular_entries() {
+    let _vfs = TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let link = "/tmp/umask-lchmod-link";
+    let file = "/tmp/umask-lchmod-file";
+    let _ = crate::kernel_services::vfs::unlink(link);
+    let _ = crate::kernel_services::vfs::unlink(file);
+    crate::kernel_services::vfs::symlink("/hello.txt", link).unwrap();
+    let fd = crate::kernel_services::vfs::open(
+        file,
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    crate::kernel_services::vfs::close(fd).unwrap();
+
+    let page = map_lchmod_page();
+    let link_ptr = write_page_cstr(page, 0, link);
+    let file_ptr = write_page_cstr(page, 128, file);
+    let at_fdcwd = abi_linux::types::at::FDCWD as i64 as u64;
+    let nofollow = u64::from(abi_linux::types::at::SYMLINK_NOFOLLOW as u32);
+    assert_eq!(
+        crate::dispatch::dispatch(nr::FCHMODAT2, at_fdcwd, link_ptr, 0o700, nofollow, 0, 0),
+        Errno::EOPNOTSUPP.as_i64()
+    );
+    assert_eq!(
+        crate::kernel_services::vfs::lstat_path(link).unwrap().mode & 0o777,
+        0o777
+    );
+    assert_eq!(
+        crate::dispatch::dispatch(nr::FCHMODAT2, at_fdcwd, file_ptr, 0o640, nofollow, 0, 0),
+        0
+    );
+    assert_eq!(
+        crate::kernel_services::vfs::stat_path(file).unwrap().mode & 0o777,
+        0o640
+    );
+    let _ = crate::kernel_services::vfs::unlink(file);
+    let _ = crate::kernel_services::vfs::unlink(link);
+    cleanup();
+}

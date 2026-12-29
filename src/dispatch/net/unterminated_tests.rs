@@ -8,6 +8,7 @@ use crate::kernel_services::fd::{fd_close, fd_close_all, fd_init, fd_read, fd_wr
 
 use super::tests::scratch;
 use super::*;
+use crate::dispatch::net::unix_addr;
 
 const SOCKADDR: usize = 128;
 const DATA: usize = 256;
@@ -26,8 +27,8 @@ fn cleanup() {
 }
 
 fn unterminated_address(page: u64, offset: usize, name: &[u8]) -> (u64, u64) {
-    let mut raw = alloc::vec![0u8; unix::SOCKADDR_UN_LEN];
-    raw[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
+    let mut raw = alloc::vec![0u8; unix_addr::SOCKADDR_UN_LEN];
+    raw[0..2].copy_from_slice(&unix_addr::AF_UNIX.to_ne_bytes());
     raw[2..2 + name.len()].copy_from_slice(name);
     let length = 2 + name.len();
     scratch::write_bytes(page + offset as u64, &raw[..length]);

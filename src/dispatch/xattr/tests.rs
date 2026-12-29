@@ -102,6 +102,7 @@ fn nonroot_with(caps: &[u32]) -> Credentials {
 }
 
 fn setup() {
+    crate::dispatch::install_kernel_hooks();
     vfs::init().unwrap();
     vfs::fd_close_all(0);
     test_support::clear();
@@ -173,7 +174,11 @@ fn set_get_list_remove_security_capability_and_cap_setfcap_check() {
 
     // Exec metadata reads the same attribute and mode bits.
     let image = crate::kernel_services::exec::load_exec_image("/caps-file").unwrap();
-    let caps = image.file_caps.expect("file capabilities");
+    let privilege = image
+        .file_privilege
+        .as_ref()
+        .expect("file privilege metadata");
+    let caps = crate::security_uapi::file_caps::FileCapability::parse(&privilege.data).unwrap();
     assert_eq!(caps.permitted, 1 << CAP_SYS_ADMIN);
     assert_eq!(caps.inheritable, 1 << CAP_CHOWN);
     assert!(caps.effective);

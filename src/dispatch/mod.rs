@@ -57,10 +57,6 @@ pub(crate) use crate::kernel_services::console_io::{
     ConsoleReadOutcome, console_has_input, console_read, console_try_read,
 };
 #[allow(unused_imports)]
-pub(crate) use crate::kernel_services::poll_support::{
-    poll_scan_for, poll_timerfd_deadline_for, write_epoll_events_for,
-};
-#[allow(unused_imports)]
 pub(crate) use crate::kernel_services::user_mem::{
     MAX_EXEC_ARGS, MAX_EXEC_ENVP, MAX_EXEC_STRING, MAX_EXEC_TOTAL, user_slice, user_slice_for,
     user_slice_mut, user_slice_mut_for,
@@ -93,13 +89,19 @@ pub fn install_result_encoder() {
 /// process slot inheritance and destruction.
 pub fn install_kernel_hooks() {
     install_result_encoder();
+    net::netlink_uapi::install();
     crate::kernel_services::process::set_policy_reset_hook(crate::seccomp::reset);
     crate::kernel_services::process::set_policy_inherit_hook(crate::seccomp::inherit);
+    process::install_exec_format_hook();
+    crate::security_uapi::install_hooks();
     crate::kernel_services::process::set_waitid_writer(process::waitid_writer);
     crate::kernel_services::process::set_wait_status_writer(process::wait_status_writer);
     crate::kernel_services::process::set_signal_wait_writer(signal::signal_wait_writer);
     inotify::install_notify_codec();
     signal::install_signalfd_codec();
+    poll::install_hooks();
+    select::install_hooks();
+    sysvipc::install_hooks();
     crate::signal_frame::install_signal_frame_hooks();
 }
 
@@ -233,7 +235,7 @@ pub(crate) fn limit_of_pid_for_enforcement(
     pid: u64,
     resource: u64,
 ) -> Option<abi_linux::structs::Rlimit> {
-    crate::kernel_services::process::limit_of_pid(pid, resource).ok()
+    process::limit_of_pid(pid, resource).ok()
 }
 
 /// Maximum number of entries accepted by `readv`/`writev` (Linux `UIO_MAXIOV`).
@@ -254,9 +256,6 @@ const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 
-#[allow(unused_imports)]
-pub(crate) use crate::kernel_services::poll_support::{MAX_POLL_FDS, POLLFD_SIZE};
-
 /// `fcntl` commands with a modelled answer.
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -270,24 +269,6 @@ const F_GET_SEALS: u64 = 1034;
 /// `prctl` options accepted as success no-ops.
 const PR_SET_PDEATHSIG: u64 = 1;
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
-
-/// Console `ioctl` requests.
-const TCGETS: u64 = 0x5401;
-const TCGETS2: u64 = 0x802c_542a;
-const TCSETS2: u64 = 0x402c_542b;
-const TCSETSW2: u64 = 0x402c_542c;
-const TCSETSF2: u64 = 0x402c_542d;
-const TCSETS: u64 = 0x5402;
-const TCSETSW: u64 = 0x5403;
-const TCSETSF: u64 = 0x5404;
-const TIOCGPGRP: u64 = 0x540f;
-const TIOCSPGRP: u64 = 0x5410;
-const TIOCGWINSZ: u64 = 0x5413;
-const TIOCSWINSZ: u64 = 0x5414;
-const TIOCNOTTY: u64 = 0x5422;
-const TIOCSCTTY: u64 = 0x540e;
-const TIOCGPTN: u64 = 0x8004_5430;
-const TIOCSPTLCK: u64 = 0x4004_5431;
 
 pub use crate::kernel_services::timer::TIMER_TICKS_PER_SEC;
 /// Fallback realtime epoch: 2026-01-01T00:00:00Z.

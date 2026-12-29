@@ -8,12 +8,13 @@ use abi_linux::types::seek;
 use kernel_core::task::TaskState;
 
 use crate::dispatch::dispatch;
-use crate::kernel_services::fd::{
-    FD_MAX, POLLIN, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_is_open, fd_lseek,
-    fd_memfd_alloc, fd_pipe, fd_poll, fd_read, fd_set_status_flags, fd_status_flags, fd_write,
-};
-use crate::kernel_services::net::{
+use crate::dispatch::net::sockopt_uapi::{
     SO_ACCEPTCONN, SO_DOMAIN, SO_PEERCRED, SO_PROTOCOL, SO_TYPE, SOL_SOCKET,
+};
+use crate::dispatch::net::unix_addr;
+use crate::kernel_services::fd::{
+    FD_MAX, Readiness, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_is_open, fd_lseek,
+    fd_memfd_alloc, fd_pipe, fd_poll, fd_read, fd_set_status_flags, fd_status_flags, fd_write,
 };
 use crate::kernel_services::process::test_support;
 
@@ -83,8 +84,8 @@ fn put_u64(page: u64, offset: usize, value: u64) {
 }
 
 fn unix_address(page: u64, offset: usize, name: &[u8]) -> (u64, u32) {
-    let mut raw = [0u8; unix::SOCKADDR_UN_LEN];
-    raw[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
+    let mut raw = [0u8; unix_addr::SOCKADDR_UN_LEN];
+    raw[0..2].copy_from_slice(&unix_addr::AF_UNIX.to_ne_bytes());
     raw[2..2 + name.len()].copy_from_slice(name);
     let length = 2 + name.len() + 1;
     scratch::write_bytes(page + offset as u64, &raw[..length]);
@@ -95,7 +96,7 @@ fn assert_unix_path(page: u64, offset: usize, length: u32, expected: &[u8]) {
     assert_eq!(length as usize, 2 + expected.len() + 1);
     let mut raw = alloc::vec![0u8; length as usize];
     scratch::read_bytes(page + offset as u64, &mut raw);
-    assert_eq!(u16::from_ne_bytes([raw[0], raw[1]]), unix::AF_UNIX);
+    assert_eq!(u16::from_ne_bytes([raw[0], raw[1]]), unix_addr::AF_UNIX);
     assert_eq!(&raw[2..2 + expected.len()], expected);
     assert_eq!(raw[2 + expected.len()], 0);
 }
@@ -296,7 +297,7 @@ fn cross_slot_rights_listener_keeps_socket_semantics_and_accepts() {
 
     slots.set(1);
     assert_eq!(getsockopt_i32(page, received, SO_ACCEPTCONN), (0, 1, 4));
-    assert_eq!(fd_poll(1, received, POLLIN), 0);
+    assert_eq!(fd_poll(1, received, Readiness::READABLE), Readiness::NONE);
     assert_eq!(
         dispatch(
             nr::ACCEPT4,
@@ -329,7 +330,10 @@ fn cross_slot_rights_listener_keeps_socket_semantics_and_accepts() {
     );
 
     slots.set(1);
-    assert_eq!(fd_poll(1, received, POLLIN) & POLLIN, POLLIN);
+    assert_eq!(
+        fd_poll(1, received, Readiness::READABLE),
+        Readiness::READABLE
+    );
     let accepted = dispatch(
         nr::ACCEPT4,
         received,

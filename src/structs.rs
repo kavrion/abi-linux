@@ -5,7 +5,89 @@
 
 #![allow(non_snake_case)]
 
-pub use kavrion_abi::types::{Itimerspec, Itimerval, Rlimit, Termios, Timespec, Timeval, WinSize};
+pub use kavrion_abi::types::Timespec;
+
+/// `struct timeval` (x86_64 Linux ABI, 16 bytes).
+///
+/// The neutral service contract uses nanosecond [`Timespec`] or
+/// `core::time::Duration`; this layout is the Linux userspace representation
+/// encoded and decoded by the dispatcher.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+impl Timeval {
+    /// Zero timeout.
+    pub const ZERO: Self = Self {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+
+    /// Build a `timeval` from a signed microsecond count.
+    pub const fn from_micros(micros: i64) -> Self {
+        Self {
+            tv_sec: micros.div_euclid(kavrion_abi::time::USEC_PER_SEC),
+            tv_usec: micros.rem_euclid(kavrion_abi::time::USEC_PER_SEC),
+        }
+    }
+}
+
+/// `struct itimerval` for interval timers (seconds and microseconds).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Itimerval {
+    pub it_interval: Timeval,
+    pub it_value: Timeval,
+}
+
+/// `struct itimerspec` for POSIX timers and timerfd (seconds and nanoseconds).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Itimerspec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+/// `struct termios` (x86_64 Linux ABI, 36 bytes).
+///
+/// The neutral terminal service stores semantic flags and named control
+/// characters; this layout is the Linux userspace representation encoded by
+/// the dispatcher.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Termios {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_line: u8,
+    pub c_cc: [u8; 19],
+}
+
+/// `struct winsize` (x86_64 Linux ABI, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+/// `struct rlimit` (x86_64 Linux ABI, 16 bytes).
+///
+/// The neutral service contract uses `ResourceLimit { current, maximum }`;
+/// this layout is the Linux userspace representation encoded by the
+/// dispatcher.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rlimit {
+    pub rlim_cur: u64,
+    pub rlim_max: u64,
+}
 
 /// Queued signal information record `struct signalfd_siginfo` (x86_64, 128 bytes).
 #[repr(C)]
@@ -409,6 +491,13 @@ mod tests {
     #[test]
     fn itimerspec_layout() {
         use core::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<Timeval>(), 16);
+        assert_eq!(align_of::<Timeval>(), 8);
+        assert_eq!(offset_of!(Timeval, tv_sec), 0);
+        assert_eq!(offset_of!(Timeval, tv_usec), 8);
+        assert_eq!(Timeval::from_micros(1_500_001).tv_sec, 1);
+        assert_eq!(Timeval::from_micros(1_500_001).tv_usec, 500_001);
 
         assert_eq!(size_of::<Itimerspec>(), 32);
         assert_eq!(align_of::<Itimerspec>(), 8);

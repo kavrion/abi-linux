@@ -381,7 +381,7 @@ fn posix_timers_create_settime_gettime_overrun_and_delete() {
     use crate::dispatch::dispatch;
     use crate::kernel_services::process::test_support::{self, TABLE_TEST_LOCK};
     use crate::structs::SigEvent;
-    use abi_linux::signal::{SI_TIMER, SIGALRM, sigev};
+    use abi_linux::signal::{SIGALRM, sigev};
     use abi_linux::syscall::nr;
     use kernel_core::task::TaskState;
 
@@ -466,8 +466,11 @@ fn posix_timers_create_settime_gettime_overrun_and_delete() {
     let _ = crate::kernel_services::timer::take_expired_timers(&mut fired);
     let alarm = super::super::signal::service_signal(SIGALRM as u64).expect("alarm mapping");
     let queued = crate::kernel_services::fd::take_queued_siginfo(0, alarm)
-        .expect("timer expiration queues SI_TIMER siginfo");
-    assert_eq!(queued.code, SI_TIMER);
+        .expect("timer expiration queues timer siginfo");
+    assert_eq!(
+        queued.origin,
+        crate::kernel_services::signals::SignalOrigin::Timer
+    );
     assert_eq!(queued.pid, timer_id as u32);
     // Disarmed after the one-shot expiration.
     assert_eq!(

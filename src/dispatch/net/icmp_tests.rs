@@ -5,10 +5,11 @@ use abi_linux::structs::Ucred;
 use abi_linux::syscall::nr;
 
 use crate::dispatch::dispatch;
-use crate::kernel_services::fd::{fd_close, fd_close_all, fd_init, fd_socket};
-use crate::kernel_services::net::{
-    NetSocket, SO_DOMAIN, SO_ERROR, SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUF, SO_TYPE, SOL_SOCKET,
+use crate::dispatch::net::sockopt_uapi::{
+    SO_DOMAIN, SO_ERROR, SO_PEERGROUPS, SO_PROTOCOL, SO_RCVBUF, SO_TYPE, SOL_SOCKET,
 };
+use crate::kernel_services::fd::{fd_close, fd_close_all, fd_init, fd_socket};
+use crate::kernel_services::net::NetSocket;
 
 use super::tests::scratch;
 use super::*;
