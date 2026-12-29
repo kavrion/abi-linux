@@ -82,7 +82,7 @@ kernel Linux).
   `AbiId` de la tarea. El build por defecto de `kernel` es native-only
   (`default = ["abi-native"]`) y no incluye `abi-linux`; el perfil Arch-compat
   activa la feature `abi-linux` y fija PID 1 a `AbiId::LINUX`. Sin la feature,
-  `src/native.rs` ejecuta el init nativo KNA-1 de línea.
+  `repos/kernel/src/native.rs` ejecuta el init nativo KNA-1 de línea.
 - `repos/services` (`kernel-services`, 705 tests) concentra los servicios
   neutrales (`process`, `fd`, `vfs`, `net`, `console`, `console_io`, `timer`,
   `poll_support`, `select`, `sysvipc`, `drm`, `input`, `page_cache`, `pci`,
@@ -122,23 +122,25 @@ kernel.
   ["test-support"]`, `pub use kernel_services`) para exponer
   `process::test_support`, `vfs::TEST_LOCK` y demás helpers sin afectar al build
   de librería ni al modo `no_std` de producción.
-- **Codecs de wire de protocolo:** `kernel-net` mantiene `linux_errno` para
-  respuestas rtnetlink (`repos/net/src/netlink/route/wire.rs`) y tablas
-  numéricas rtnetlink privadas en `netlink/route.rs` (sin API pública; la API
-  neutral es `kernel_net::network` y `network/convert.rs` traduce), y
-  `kernel-fs` mantiene `wire_error`/`map_wire_error` para `Rlerror` de 9P2000.L
-  (`repos/fs/src/ninep/proto.rs`). Son codecs de protocolo/fallbacks, no deuda
-  de frames ABI de userspace; se documentan en sus crates.
+- **Codecs de wire de protocolo:** la uAPI y el codec rtnetlink (`linux_errno`)
+  viven en `repos/abi-linux/src/dispatch/net/netlink_uapi.rs` y
+  `repos/abi-linux/src/dispatch/net/netlink/route/wire.rs`; el inventario
+  neutral y su API pública quedan en `repos/net/src/netlink/route.rs`
+  (`kernel_net::network` y `network/convert.rs` traducen). `kernel-fs` mantiene
+  `wire_error`/`map_wire_error` para `Rlerror` de 9P2000.L en
+  `repos/fs/src/ninep/proto.rs`. Son codecs de protocolo/fallbacks, no deuda de
+  frames ABI de userspace; se documentan en sus crates.
 - **Deuda restante honesta:** `abi-linux.toml` `signed=false` (sin clave del
   propietario en el workspace); faltan `Rusage`, `SigAction` y `SigSet` en
-  `structs.rs`; `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`
-  conservan fallback mínimo neutral para tests nativos (los tests de vistas
-  Linux, 130+, ya están en `abi-linux`); `services/src/fd/mount.rs` y
-  comentarios residuales; `repos/tests/userland/compositor.rs` usa constantes
-  DRM antiguas (fuera de workspace tests); el wrapper
-  `dynamic::plan_main(&Elf64Header)`/`ElfError` en services lo usa
-  `dispatch/mm.rs`; `core/policy.rs` default `AllowUser` (nativo instala
-  `Strict`); reloj/timers KNA con polling/yield. Los servicios/servidores KNA-1
+  `structs.rs`; `repos/fs/src/sysfs/fallback.rs` y
+  `repos/fs/src/devfs/catalog.rs` conservan fallback mínimo neutral para tests
+  nativos (los tests de vistas Linux, 130+, ya están en `abi-linux`);
+  `repos/services/src/fd/mount.rs` y comentarios residuales;
+  `repos/tests/userland/compositor.rs` usa constantes DRM antiguas (fuera de
+  workspace tests); el wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` de
+  `repos/services/src/dynamic/mod.rs` lo usa `dispatch/mm.rs`; default
+  `AllowUser` en `repos/core/src/policy.rs` (nativo instala `Strict`);
+  reloj/timers KNA con polling/yield. Los servicios/servidores KNA-1
   nativos completos (`TASK_SPAWN`, transferencia de handles IPC, VM shared/
   reserve/guard/parcial, timers wait-queue), el userland ring3 nativo,
   ARM/aarch64 y microkernel son el siguiente gran bloque.
@@ -172,9 +174,10 @@ kernel.
    con `install_kernel_hooks()`/`linux_views::install()`; `repos/user` es
    userland nativo KNA-1 sobre `kavrion-abi`.
 3. **Fase 3**: completar los tipos/constantes Linux pendientes (`Rusage`,
-   `SigAction`, `SigSet`) y la deuda residual de protocolo/fallbacks
-   (`kernel-net/src/netlink/route.rs`, `kernel-fs/src/sysfs/fallback.rs` y
-   `devfs/catalog.rs`, wrapper `dynamic::plan_main`).
+   `SigAction`, `SigSet`) y la deuda residual de fallbacks
+   (`repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`, wrapper
+   `dynamic::plan_main` en `repos/services/src/dynamic/mod.rs`); el codec
+   rtnetlink ya vive en `repos/abi-linux/src/dispatch/net/`.
 4. **Fase 4 (paquete base presente)**: manifiesto `abi-linux.toml`
    (`contract_tests=50`, `adapter_tests=723`) y `PKGBUILD` de
    `kavrion-abi-linux` existentes; el perfil Arch-compat activa la feature

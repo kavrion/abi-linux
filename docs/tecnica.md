@@ -176,8 +176,8 @@ de ella.
     en `repos/kernel/src/abi.rs`, con `NATIVE_PERSONALITY` siempre y
     `LINUX_PERSONALITY` solo bajo `#[cfg(feature = "abi-linux")]`. El perfil
     Arch-compat (feature `abi-linux`) asigna `AbiId::LINUX` a PID 1 y sus
-    procesos; el build native-only usa `src/native.rs` y el default de tareas de
-    `kernel-services` es `AbiId::NATIVE`. Una personalidad no llama a otra: el
+    procesos; el build native-only usa `repos/kernel/src/native.rs` y el default
+    de tareas de `kernel-services` es `AbiId::NATIVE`. Una personalidad no llama a otra: el
     adaptador Linux despacha a `dispatch/` y devuelve `-errno`; el nativo
     despacha a KNA-1 y devuelve estados `KvError::as_status()`.
 13. **Adaptador kernel (`dispatch/`).** El antiguo `kernel/src/syscall/` vive
@@ -188,7 +188,7 @@ de ella.
     `process::result` (result encoder) y `process::policy`. Se eliminaron las
     tablas duplicadas de consola, timers reales/POSIX, calibración de tick,
     scan poll/epoll, select, SysV IPC, límites, prctl y prioridades. Se añadió
-    `install_kernel_hooks()` (llamado desde `kernel/src/init.rs` en el perfil
+    `install_kernel_hooks()` (llamado desde `repos/kernel/src/init.rs` en el perfil
     compat), que instala `encode_linux_result`, hooks de política seccomp
     (`crate::seccomp::reset`/`inherit`), los hooks de ejecución
     (`dispatch/process/exec/`: script `#!`, `ImageFormat` ELF64 con
@@ -306,21 +306,23 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 2. **Fase 2 (completada)**: dispatcher movido a `src/dispatch/` (más de 130
    archivos) como adaptador fino sobre `kernel-services`, feature
    `kernel-adapter` default y desactivable para consumidores de
-   biblioteca/kernel; se movieron aquí seccomp (motor), `signal_frame.rs`,
-   `security_uapi/`, `linux_views/`, `user_runtime/` y toda la uAPI Linux
+   biblioteca/kernel; se movieron aquí seccomp (motor),
+   `repos/abi-linux/src/signal_frame.rs`, `security_uapi/`, `linux_views/`,
+   `user_runtime/` y toda la uAPI Linux
    extraída de red/netlink, DRM/input, proceso/exec/rlimit, montajes, consola,
    poll/select, SysV IPC y klog; se instalan hooks/vistas con
    `install_kernel_hooks()`/`linux_views::install()`. `kernel` la declara
    opcional y el default native-only no la enlaza; `repos/user` es userland
    nativo KNA-1 sobre `kavrion-abi`.
 3. **Fase 3 (en curso)**: completar los tipos/constantes Linux pendientes y la
-   deuda residual: tablas rtnetlink privadas en `kernel-net/src/netlink/
-   route.rs` (API neutral `kernel_net::network` separada y `network/convert.rs`),
-   fallbacks mínimos en `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`,
-   `services/src/fd/mount.rs`/comentarios residuales, wrapper
-   `dynamic::plan_main(&Elf64Header)`/`ElfError` usado por `dispatch/mm.rs`,
-   default `AllowUser` en `core/policy.rs` (nativo instala `Strict`) y
-   reloj/timers KNA con polling/yield. Las tablas wire 9P2002.L/netlink
+   deuda residual: inventario neutral en `repos/net/src/netlink/route.rs` con el
+   codec rtnetlink ya en `repos/abi-linux/src/dispatch/net/`, fallbacks mínimos
+   en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`,
+   `repos/services/src/fd/mount.rs`/comentarios residuales, wrapper
+   `dynamic::plan_main(&Elf64Header)`/`ElfError` de
+   `repos/services/src/dynamic/mod.rs` usado por `dispatch/mm.rs`, default
+   `AllowUser` en `repos/core/src/policy.rs` (nativo instala `Strict`) y
+   reloj/timers KNA con polling/yield. Las tablas wire 9P2000.L/netlink
    (`linux_errno`, `wire_error`/`map_wire_error`) son codecs de protocolo, no
    frames ABI de userspace.
 4. **Fase 4 (paquete base presente)**: manifiesto `abi-linux.toml` (schema 1,

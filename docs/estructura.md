@@ -246,9 +246,10 @@ cargo check -p abi-linux --target x86_64-unknown-none --offline
   `kernel-core` y `kernel-services` (y `pub use kernel_services`). La
   dev-dependency `kernel-services` activa `test-support` para tests. Sin `std`
   fuera de tests ni crates externos.
-- Tablas de `errno` de protocolos de wire (rtnetlink en `kernel-net`, 9P en
-  `kernel-fs`): son codecs de protocolo locales de esos crates, no frames ABI de
-  userspace.
+- Codecs de `errno` de protocolos de wire: netlink (`linux_errno` y codecs
+  rtnetlink/genetlink/uevent) vive en `dispatch/` de este crate y 9P2000.L
+  (`wire_error`/`map_wire_error`) en `kernel-fs`
+  (`repos/fs/src/ninep/proto.rs`); no son frames ABI de userspace.
 - Cambios incompatibles con Linux: renumerar syscalls/errores, reordenar campos
   o cambiar tamaños existentes. Si un layout evoluciona, se añade un tipo nuevo.
 
