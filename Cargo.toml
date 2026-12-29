@@ -12,8 +12,9 @@ kernel-core = { path = "../core", optional = true }
 kernel-services = { path = "../services", optional = true }
 
 [features]
-default = ["kernel-adapter"]
+default = ["kernel-adapter", "user-runtime"]
 kernel-adapter = ["dep:kernel-core", "dep:kernel-services"]
+user-runtime = []
 
 [dev-dependencies]
 kernel-boot = { path = "../boot" }

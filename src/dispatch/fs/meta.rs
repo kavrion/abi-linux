@@ -6,7 +6,7 @@ use core::mem::size_of;
 
 use crate::kernel_services::fs::mount::{MountFlags, MountPoint};
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
-use crate::kernel_services::fs::vfs::InodeRef;
+use crate::kernel_services::fs::vfs::{InodeRef, device_parts};
 use abi_linux::Errno;
 use abi_linux::flags::StatxMask;
 use abi_linux::statfs as magic;
@@ -323,27 +323,30 @@ fn filesystem_dev_major_minor(dev: u64) -> (u32, u32) {
     }
 }
 
-/// Encode `(major, minor)` in the Linux x86_64 `st_dev` layout.
-fn encode_st_dev(dev: u64) -> u64 {
-    let (major, minor) = filesystem_dev_major_minor(dev);
-    if major == 0 && minor == 0 {
-        return 0;
-    }
+/// Encode `(major, minor)` in the Linux x86_64 `dev_t` layout.
+fn encode_linux_dev(major: u32, minor: u32) -> u64 {
     let major = u64::from(major & 0xfff) << 8;
     let minor_low = u64::from(minor & 0xff);
     let minor_high = u64::from(minor & !0xff) << 12;
     major | minor_low | minor_high
 }
 
-/// Split a Linux `dev_t` value into `(major, minor)`.
-fn decode_dev(dev: u64) -> (u32, u32) {
-    if dev == 0 {
-        return (0, 0);
+/// Encode a portable VFS filesystem id in the Linux x86_64 `st_dev` layout.
+fn encode_st_dev(dev: u64) -> u64 {
+    let (major, minor) = filesystem_dev_major_minor(dev);
+    if major == 0 && minor == 0 {
+        return 0;
     }
-    let raw = (dev & 0xffff_ffff) as u32;
-    let major = (raw >> 8) & 0xfff;
-    let minor = (raw & 0xff) | ((raw >> 12) & 0xfff00);
-    (major, minor)
+    encode_linux_dev(major, minor)
+}
+
+/// Translate a portable VFS device identifier into Linux `st_rdev` layout.
+fn encode_st_rdev(device: u64) -> u64 {
+    if device == 0 {
+        return 0;
+    }
+    let (major, minor) = device_parts(device);
+    encode_linux_dev(major, minor)
 }
 
 /// Build the Linux x86_64 `struct stat` from the portable VFS metadata.
@@ -371,7 +374,7 @@ pub fn stat_to_abi(meta: Metadata) -> Stat {
         st_uid: meta.uid,
         st_gid: meta.gid,
         __pad0: 0,
-        st_rdev: meta.rdev,
+        st_rdev: encode_st_rdev(meta.rdev),
         st_size: size,
         st_blksize: 4096,
         st_blocks: blocks,
@@ -400,7 +403,7 @@ fn statx_timestamp(time: Timespec) -> StatxTimestamp {
 pub fn statx_to_abi(meta: Metadata) -> Statx {
     let zero = StatxTimestamp::default();
     let (dev_major, dev_minor) = filesystem_dev_major_minor(meta.dev);
-    let (rdev_major, rdev_minor) = decode_dev(meta.rdev);
+    let (rdev_major, rdev_minor) = device_parts(meta.rdev);
     Statx {
         stx_mask: StatxMask::BASIC_STATS.bits(),
         stx_blksize: 4096,
@@ -589,6 +592,50 @@ pub(crate) fn sys_fstatfs(fd: u64, buf: u64) -> i64 {
         crate::kernel_services::fd::FdFsClass::Mount => statfs_for_name("tmpfs", false),
     };
     write_user(buf, statfs)
+}
+
+#[cfg(test)]
+mod device_number_tests {
+    use super::*;
+    use crate::kernel_services::fs::vfs::device_number;
+
+    #[test]
+    fn device_identifiers_translate_to_linux_stat_layout() {
+        let meta = Metadata {
+            rdev: device_number(1, 3),
+            ..Metadata::default()
+        };
+        assert_eq!(stat_to_abi(meta).st_rdev, 0x103);
+        let statx = statx_to_abi(meta);
+        assert_eq!((statx.stx_rdev_major, statx.stx_rdev_minor), (1, 3));
+
+        let meta = Metadata {
+            rdev: device_number(259, 7),
+            ..Metadata::default()
+        };
+        assert_eq!(stat_to_abi(meta).st_rdev, (259 << 8) | 7);
+        let statx = statx_to_abi(meta);
+        assert_eq!((statx.stx_rdev_major, statx.stx_rdev_minor), (259, 7));
+
+        let meta = Metadata {
+            rdev: device_number(136, 0x12345),
+            ..Metadata::default()
+        };
+        assert_eq!(
+            stat_to_abi(meta).st_rdev,
+            ((136u64) << 8) | 0x45 | ((0x12300u64) << 12)
+        );
+        let statx = statx_to_abi(meta);
+        assert_eq!((statx.stx_rdev_major, statx.stx_rdev_minor), (136, 0x12345));
+
+        let plain = Metadata {
+            rdev: 0,
+            ..Metadata::default()
+        };
+        assert_eq!(stat_to_abi(plain).st_rdev, 0);
+        assert_eq!(statx_to_abi(plain).stx_rdev_major, 0);
+        assert_eq!(statx_to_abi(plain).stx_rdev_minor, 0);
+    }
 }
 
 #[cfg(test)]

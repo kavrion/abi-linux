@@ -409,11 +409,11 @@ mod tests {
 
     #[test]
     fn systemd_user_service_capability_flow_reaches_exec() {
-        use crate::kernel_services::process::ExecImage;
+        use crate::kernel_services::process::{ExecImage, PrivilegePolicy};
         use abi_linux::caps::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 
         let mut creds = Credentials::root();
-        creds.keepcaps = true;
+        creds.policy.insert(PrivilegePolicy::KEEP_CAPS);
         let keep = (1u64 << CAP_SETUID)
             | (1u64 << CAP_SETGID)
             | (1u64 << CAP_SYS_ADMIN)
@@ -455,17 +455,14 @@ mod tests {
         // Final pre-exec drop of the temporary bootstrap capabilities.
         creds = apply_capset(raw_data(0, permitted & !(sys_admin | setpcap), 0), creds)
             .expect("drop bootstrap caps");
-        creds.keepcaps = false;
+        creds.policy.remove(PrivilegePolicy::KEEP_CAPS);
 
         let image = ExecImage {
-            file_caps: None,
-            setuid: false,
-            setgid: false,
             uid: 1000,
             gid: 1000,
-            nosuid: false,
+            ..ExecImage::default()
         };
-        crate::kernel_services::process::apply_exec_credentials(&mut creds, &image, true);
+        crate::security_uapi::file_caps::apply_exec_credentials(&mut creds, &image, true);
         assert_eq!(creds.euid, 1000);
         assert_eq!(creds.caps.effective, 0);
         assert_eq!(creds.caps.permitted, 0);

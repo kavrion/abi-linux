@@ -280,7 +280,7 @@ fn close_pidfd(fd: u64) {
 mod tests {
     use super::*;
     use crate::kernel_services::fd::{
-        POLLIN, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_pidfd_pid, fd_poll,
+        Readiness, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_pidfd_pid, fd_poll,
     };
     use crate::kernel_services::process::test_support::{
         TABLE_TEST_LOCK, clear, install, install_child, install_thread, set_current,
@@ -476,10 +476,10 @@ mod tests {
         let fd = outcome.pidfd.expect("pidfd");
         assert_eq!(fd_pidfd_pid(fd).unwrap(), CHILD_PID);
         assert!(fd_get_cloexec(SLOT, fd).unwrap());
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
 
         install_child(1, CHILD_PID, PARENT_PID, TaskState::Zombie);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::READABLE);
 
         fd_close(SLOT, fd).unwrap();
         cleanup();

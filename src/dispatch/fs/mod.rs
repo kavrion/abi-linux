@@ -1,13 +1,15 @@
 //! Filesystem, path and metadata syscalls.
 //!
 //! Split by responsibility:
-//! - [`path`] resolves paths, mounts, opens files and reads links;
+//! - [`path`] resolves paths, opens files and reads links;
+//! - [`mount`] decodes classic mount/unmount flags and mount attributes;
 //! - [`meta`] implements stat/statx/access/statfs and ABI conversions;
 //! - [`mutate`] implements entry, metadata, ownership and file-size changes;
 //! - [`io`] implements close/dup/getdents/fcntl/positional I/O.
 
 mod io;
 mod meta;
+pub(crate) mod mount;
 mod mutate;
 mod path;
 
@@ -58,6 +60,7 @@ pub(super) use meta::{
     sys_access, sys_faccessat, sys_faccessat2, sys_fstat, sys_fstatfs, sys_lstat, sys_newfstatat,
     sys_stat, sys_statfs, sys_statx,
 };
+pub(super) use mount::{sys_mount, sys_umount2};
 pub(super) use mutate::{
     sys_chmod, sys_chown, sys_fallocate, sys_fchmod, sys_fchmodat, sys_fchmodat2, sys_fchown,
     sys_fchownat, sys_ftruncate, sys_lchown, sys_linkat, sys_mkdir, sys_mkdirat, sys_mknod,
@@ -70,7 +73,6 @@ pub(super) use path::readlink_at;
 pub(super) use path::resolve_path;
 pub(super) use path::{
     decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow, resolve_user_path,
-    resolve_user_path_nofollow, sys_chdir, sys_chroot, sys_creat, sys_getcwd, sys_mount,
-    sys_openat, sys_pivot_root, sys_readlink, sys_readlinkat, sys_umount2, sys_unlink,
-    sys_unlinkat,
+    resolve_user_path_nofollow, sys_chdir, sys_chroot, sys_creat, sys_getcwd, sys_openat,
+    sys_pivot_root, sys_readlink, sys_readlinkat, sys_unlink, sys_unlinkat,
 };

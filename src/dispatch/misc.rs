@@ -10,10 +10,10 @@ use kernel_core::mem::PAGE_SIZE;
 
 use crate::kernel_services::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
 use crate::kernel_services::process::{
-    Credentials, SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED, SECBIT_NO_CAP_AMBIENT_RAISE,
-    SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED, SECBIT_NO_SETUID_FIXUP, SECBIT_NO_SETUID_FIXUP_LOCKED,
-    SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, current_credentials, process_snapshot,
-    set_current_credentials,
+    Credentials, PrivilegePolicy, current_credentials, process_snapshot, set_current_credentials,
+};
+use crate::security_uapi::securebits::{
+    SECURE_ALL_BITS, SECURE_ALL_LOCKS, policy_from_securebits, securebits_from_policy,
 };
 
 pub(super) use crate::kernel_services::process::reset_dumpable_after_exec;
@@ -177,21 +177,6 @@ pub(super) const PR_CAP_AMBIENT_LOWER: u64 = 3;
 /// `PR_CAP_AMBIENT_CLEAR_ALL`: drop every ambient bit.
 pub(super) const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
 
-/// Every `SECBIT_*` bit the model knows.
-const SECURE_ALL_BITS: u32 = SECBIT_NOROOT
-    | SECBIT_NOROOT_LOCKED
-    | SECBIT_NO_SETUID_FIXUP
-    | SECBIT_NO_SETUID_FIXUP_LOCKED
-    | SECBIT_KEEP_CAPS
-    | SECBIT_KEEP_CAPS_LOCKED
-    | SECBIT_NO_CAP_AMBIENT_RAISE
-    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
-/// Securebits that cannot be cleared once set.
-const SECURE_ALL_LOCKS: u32 = SECBIT_NOROOT_LOCKED
-    | SECBIT_NO_SETUID_FIXUP_LOCKED
-    | SECBIT_KEEP_CAPS_LOCKED
-    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
-
 /// `prctl(option, ...)`: capability/securebits, dumpable, parent-death and
 /// subreaper options plus the historical success no-op subset.
 ///
@@ -344,8 +329,11 @@ pub(super) fn prctl_apply(
     creds: &mut Credentials,
 ) -> Result<(i64, bool), Errno> {
     match option {
-        PR_GET_KEEPCAPS => Ok((creds.keepcaps as i64, false)),
-        PR_GET_SECUREBITS => Ok((i64::from(creds.securebits), false)),
+        PR_GET_KEEPCAPS => Ok((
+            creds.policy.contains(PrivilegePolicy::KEEP_CAPS) as i64,
+            false,
+        )),
+        PR_GET_SECUREBITS => Ok((i64::from(securebits_from_policy(creds.policy)), false)),
         PR_CAPBSET_READ => Ok((capbset_read(arg2, creds)?, false)),
         PR_CAP_AMBIENT if arg2 == PR_CAP_AMBIENT_IS_SET => {
             Ok((ambient_is_set(arg3, creds)?, false))
@@ -372,19 +360,19 @@ pub(super) fn prctl_apply(
 
 /// `PR_SET_KEEPCAPS`: only 0 and 1 are accepted.
 fn set_keepcaps(arg: u64, creds: &mut Credentials) -> Result<(), Errno> {
-    creds.keepcaps = match arg {
-        0 => false,
-        1 => true,
+    match arg {
+        0 => creds.policy.remove(PrivilegePolicy::KEEP_CAPS),
+        1 => creds.policy.insert(PrivilegePolicy::KEEP_CAPS),
         _ => return Err(Errno::EINVAL),
-    };
+    }
     Ok(())
 }
 
 /// `PR_SET_SECUREBITS`: mask the securebits and honor the locked ones.
 ///
-/// The model keeps `keepcaps` as a separate field, so `PR_SET_KEEPCAPS` and the
-/// `SECBIT_KEEP_CAPS` bit do not alias each other. A change requires
-/// `CAP_SETPCAP` and may add bits but never clear a locked one.
+/// The neutral policy keeps the separate keep-capabilities request flag apart
+/// from the `SECBIT_KEEP_CAPS` bit, so `PR_SET_SECUREBITS` preserves it. A
+/// change requires `CAP_SETPCAP` and may add bits but never clear a locked one.
 fn set_securebits(bits: u64, creds: &mut Credentials) -> Result<(), Errno> {
     let bits = u32::try_from(bits).map_err(|_| Errno::EINVAL)?;
     if bits & !SECURE_ALL_BITS != 0 {
@@ -393,10 +381,16 @@ fn set_securebits(bits: u64, creds: &mut Credentials) -> Result<(), Errno> {
     if !creds.has_cap_effective(CAP_SETPCAP) {
         return Err(Errno::EPERM);
     }
-    if (creds.securebits & SECURE_ALL_LOCKS) & !bits != 0 {
+    let current = securebits_from_policy(creds.policy);
+    if (current & SECURE_ALL_LOCKS) & !bits != 0 {
         return Err(Errno::EPERM);
     }
-    creds.securebits = bits;
+    let keep = creds.policy.contains(PrivilegePolicy::KEEP_CAPS);
+    let mut policy = policy_from_securebits(bits);
+    if keep {
+        policy.insert(PrivilegePolicy::KEEP_CAPS);
+    }
+    creds.policy = policy;
     Ok(())
 }
 
@@ -450,7 +444,7 @@ fn ambient_command(subcommand: u64, cap: u64, creds: &mut Credentials) -> Result
             if !creds.caps.has_permitted(cap) || !creds.caps.has_inheritable(cap) {
                 return Err(Errno::EPERM);
             }
-            if creds.has_securebit(SECBIT_NO_CAP_AMBIENT_RAISE) {
+            if creds.policy.contains(PrivilegePolicy::FORBID_AMBIENT_RAISE) {
                 return Err(Errno::EPERM);
             }
             creds.caps.ambient |= 1u64 << cap;

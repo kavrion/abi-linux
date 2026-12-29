@@ -1,26 +1,29 @@
 //! Linux adapter over the neutral POSIX timer service.
 //!
-//! The Linux `sigaction`-style `sigevent` payload is decoded here; the service
-//! receives a neutral [`TimerCreateRequest`] and the boolean absolute-time flag
-//! of `timer_settime`.
+//! The Linux `sigaction`-style `sigevent` payload and the `itimerspec`
+//! userspace layout/copies live here; the service receives a neutral
+//! [`TimerCreateRequest`], nanosecond values and returns neutral timer state.
 
-use crate::structs::SigEvent;
+use core::mem::size_of;
+
+use crate::structs::{Itimerspec, SigEvent};
 use abi_linux::signal::{SIGALRM, SIGRTMAX, sigev};
 use abi_linux::{Errno, ErrnoExt};
 
-use crate::dispatch::user::read_user;
+use crate::dispatch::user::{read_user, user_slice_mut, write_user};
 use crate::kernel_services::signals::{TimerCreateRequest, TimerNotification};
+use crate::kernel_services::timer;
 
 use super::super::signal::service_signal;
+use super::{nanos_to_timespec, timespec_to_nanos};
 
 /// Linux `TIMER_ABSTIME` flag of `timer_settime(2)`.
 const TIMER_ABSTIME: u32 = 1;
 
-fn as_i64(result: kernel_core::KernelResult<i64>) -> i64 {
-    match result {
-        Ok(value) => value,
-        Err(error) => error.as_errno().as_i64(),
-    }
+/// Decode a Linux `timer_t` argument as a non-negative integer id.
+fn decode_timer_id(value: u64) -> Result<i32, Errno> {
+    let id = value as u32 as i32;
+    if id < 0 { Err(Errno::EINVAL) } else { Ok(id) }
 }
 
 fn timer_signal(signo: i32) -> Result<u64, Errno> {
@@ -64,12 +67,27 @@ pub(in crate::dispatch) fn sys_timer_create(clockid: u64, sev: u64, timerid: u64
         },
         _ => return Errno::EINVAL.as_i64(),
     };
+    if timer::clock_kind(clockid as i32).is_none() {
+        return Errno::EINVAL.as_i64();
+    }
+    if user_slice_mut(timerid, size_of::<i32>()).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
     let request = TimerCreateRequest {
         clockid,
         value: event.sigev_value,
         notification,
     };
-    as_i64(crate::kernel_services::timer::sys_timer_create(request, timerid).map(|()| 0))
+    let id = match timer::create_timer(request) {
+        Ok(id) => id,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let result = write_user(timerid, id);
+    if result != 0 {
+        let _ = timer::delete_timer(id);
+        return result;
+    }
+    0
 }
 
 /// `timer_settime(timerid, flags, new, old)`.
@@ -85,21 +103,71 @@ pub(in crate::dispatch) fn sys_timer_settime(
     if flags & !TIMER_ABSTIME != 0 {
         return Errno::EINVAL.as_i64();
     }
-    let absolute = flags & TIMER_ABSTIME != 0;
-    as_i64(
-        crate::kernel_services::timer::sys_timer_settime(timerid, absolute, new_ptr, old_ptr)
-            .map(|()| 0),
-    )
+    let id = match decode_timer_id(timerid) {
+        Ok(id) => id,
+        Err(errno) => return errno.as_i64(),
+    };
+    if new_ptr == 0 {
+        return Errno::EFAULT.as_i64();
+    }
+    let new = match read_user::<Itimerspec>(new_ptr) {
+        Ok(new) => new,
+        Err(errno) => return errno.as_i64(),
+    };
+    let value_ns = match timespec_to_nanos(new.it_value) {
+        Ok(nanos) => nanos,
+        Err(errno) => return errno.as_i64(),
+    };
+    let interval_ns = match timespec_to_nanos(new.it_interval) {
+        Ok(nanos) => nanos,
+        Err(errno) => return errno.as_i64(),
+    };
+    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerspec>()).is_none() {
+        return Errno::EFAULT.as_i64();
+    }
+    let update = match timer::set_timer_time(id, flags & TIMER_ABSTIME != 0, value_ns, interval_ns)
+    {
+        Ok(update) => update,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    if old_ptr != 0 {
+        return write_user(
+            old_ptr,
+            Itimerspec {
+                it_interval: nanos_to_timespec(update.old_interval_ns),
+                it_value: nanos_to_timespec(update.old_value_ns),
+            },
+        );
+    }
+    0
 }
 
 /// `timer_gettime(timerid, curr)`.
 pub(in crate::dispatch) fn sys_timer_gettime(timerid: u64, curr_ptr: u64) -> i64 {
-    as_i64(crate::kernel_services::timer::sys_timer_gettime(timerid, curr_ptr).map(|()| 0))
+    let id = match decode_timer_id(timerid) {
+        Ok(id) => id,
+        Err(errno) => return errno.as_i64(),
+    };
+    let (value_ns, interval_ns) = match timer::timer_time(id) {
+        Ok(time) => time,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    write_user(
+        curr_ptr,
+        Itimerspec {
+            it_interval: nanos_to_timespec(interval_ns),
+            it_value: nanos_to_timespec(value_ns),
+        },
+    )
 }
 
 /// `timer_getoverrun(timerid)`.
 pub(in crate::dispatch) fn sys_timer_getoverrun(timerid: u64) -> i64 {
-    match crate::kernel_services::timer::sys_timer_getoverrun(timerid) {
+    let id = match decode_timer_id(timerid) {
+        Ok(id) => id,
+        Err(errno) => return errno.as_i64(),
+    };
+    match timer::timer_overrun(id) {
         Ok(overrun) => i64::from(overrun),
         Err(error) => error.as_errno().as_i64(),
     }
@@ -107,5 +175,12 @@ pub(in crate::dispatch) fn sys_timer_getoverrun(timerid: u64) -> i64 {
 
 /// `timer_delete(timerid)`.
 pub(in crate::dispatch) fn sys_timer_delete(timerid: u64) -> i64 {
-    as_i64(crate::kernel_services::timer::sys_timer_delete(timerid).map(|()| 0))
+    let id = match decode_timer_id(timerid) {
+        Ok(id) => id,
+        Err(errno) => return errno.as_i64(),
+    };
+    match timer::delete_timer(id) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
 }

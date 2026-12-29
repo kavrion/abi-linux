@@ -21,8 +21,9 @@ use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
 use kernel_core::task::TaskState;
 
-use crate::kernel_services::console::{
-    B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, VMIN, VTIME,
+use super::io::console::{
+    B38400, ECHO, ECHOE, ECHOK, ICANON, ICRNL, IEXTEN, ISIG, OPOST, TCGETS, TCSETS, TCSETSF,
+    TCSETSW, TIOCGPGRP, TIOCGWINSZ, TIOCNOTTY, TIOCSPGRP, VMIN, VTIME,
 };
 use crate::kernel_services::process::{
     ProcessExitStatus, WaitEvent, WaitEventKind, WaitIdOutcome, WaitOptions, WaitSelector,
@@ -181,9 +182,9 @@ use super::misc::{
     PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_KEEPCAPS, PR_GET_SECUREBITS,
     PR_SET_KEEPCAPS, PR_SET_SECUREBITS, prctl_apply,
 };
-use crate::kernel_services::process::{
-    CapabilitySets, Credentials, SECBIT_KEEP_CAPS, SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NOROOT,
-    SECBIT_NOROOT_LOCKED,
+use crate::kernel_services::process::{CapabilitySets, Credentials, PrivilegePolicy};
+use crate::security_uapi::securebits::{
+    SECBIT_KEEP_CAPS, SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, securebits_from_policy,
 };
 use abi_linux::caps::{CAP_CHOWN, CAP_LAST_CAP};
 
@@ -236,15 +237,15 @@ fn prctl_keepcaps_roundtrip() {
     let mut creds = Credentials::root();
     assert_eq!(prctl_value(PR_GET_KEEPCAPS, 0, 0, &mut creds), Ok(0));
     assert_eq!(prctl_value(PR_SET_KEEPCAPS, 1, 0, &mut creds), Ok(0));
-    assert!(creds.keepcaps);
+    assert!(creds.policy.contains(PrivilegePolicy::KEEP_CAPS));
     assert_eq!(prctl_value(PR_GET_KEEPCAPS, 0, 0, &mut creds), Ok(1));
     assert_eq!(
         prctl_value(PR_SET_KEEPCAPS, 2, 0, &mut creds),
         Err(Errno::EINVAL)
     );
-    assert!(creds.keepcaps);
+    assert!(creds.policy.contains(PrivilegePolicy::KEEP_CAPS));
     assert_eq!(prctl_value(PR_SET_KEEPCAPS, 0, 0, &mut creds), Ok(0));
-    assert!(!creds.keepcaps);
+    assert!(!creds.policy.contains(PrivilegePolicy::KEEP_CAPS));
 }
 
 #[test]
@@ -257,7 +258,7 @@ fn prctl_securebits_respect_locked_bits() {
         prctl_value(PR_SET_SECUREBITS, u64::from(locked), 0, &mut creds),
         Ok(0)
     );
-    assert_eq!(creds.securebits, locked);
+    assert_eq!(securebits_from_policy(creds.policy), locked);
     assert_eq!(
         prctl_value(PR_GET_SECUREBITS, 0, 0, &mut creds),
         Ok(i64::from(locked))
@@ -278,12 +279,12 @@ fn prctl_securebits_respect_locked_bits() {
         prctl_value(PR_SET_SECUREBITS, u64::from(with_keepcaps), 0, &mut creds),
         Ok(0)
     );
-    assert_eq!(creds.securebits, with_keepcaps);
+    assert_eq!(securebits_from_policy(creds.policy), with_keepcaps);
     assert_eq!(
         prctl_value(PR_SET_SECUREBITS, u64::from(locked), 0, &mut creds),
         Ok(0)
     );
-    assert_eq!(creds.securebits, locked);
+    assert_eq!(securebits_from_policy(creds.policy), locked);
 
     // Without CAP_SETPCAP (and as a non-root user) the mask is immutable.
     let mut plain = Credentials::root();
@@ -435,7 +436,7 @@ fn prctl_ambient_raise_lower_clear() {
         ),
         Ok(0)
     );
-    creds.securebits |= SECBIT_NO_CAP_AMBIENT_RAISE;
+    creds.policy.insert(PrivilegePolicy::FORBID_AMBIENT_RAISE);
     assert_eq!(
         prctl_value(
             PR_CAP_AMBIENT,
@@ -454,7 +455,7 @@ fn prctl_ambient_raise_lower_clear() {
         ),
         Ok(0)
     );
-    creds.securebits = 0;
+    creds.policy = PrivilegePolicy::NONE;
 
     // CLEAR_ALL requires the capability argument to be zero.
     assert_eq!(
@@ -2232,7 +2233,7 @@ fn epoll_syscalls_validate_flags_operations_and_buffers() {
 fn poll_validates_count_and_pointer() {
     assert_eq!(dispatch(nr::POLL, 0, 0, 0, 0, 0, 0), 0);
     assert_eq!(
-        dispatch(nr::POLL, 0, MAX_POLL_FDS + 1, 0, 0, 0, 0),
+        dispatch(nr::POLL, 0, super::poll::MAX_POLL_FDS + 1, 0, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
     assert_eq!(dispatch(nr::POLL, 0, 1, 0, 0, 0, 0), Errno::EFAULT.as_i64());
@@ -3635,7 +3636,7 @@ fn waitid_siginfo_layout_and_empty_record() {
     let info = crate::kernel_services::process::signal_wait_info(
         crate::kernel_services::signals::TERMINATE,
         Some(crate::kernel_services::fd::QueuedSiginfo {
-            code: -2,
+            origin: crate::kernel_services::signals::SignalOrigin::Timer,
             pid: 7,
             uid: 1000,
             value: 0x1122_3344_5566_7788,
@@ -3658,7 +3659,7 @@ fn waitid_siginfo_layout_and_empty_record() {
     // Signalfd records keep the 128-byte Linux layout.
     let event = crate::kernel_services::fd::SignalfdEvent {
         signal: crate::kernel_services::signals::TERMINATE,
-        code: -1,
+        origin: crate::kernel_services::signals::SignalOrigin::Queued(-1),
         pid: 8,
         uid: 1001,
         value: 0xabcd,

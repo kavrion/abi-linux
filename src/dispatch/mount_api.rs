@@ -23,6 +23,7 @@ use kernel_core::KernelError;
 
 use crate::kernel_services::fd::FsConfigCommand;
 
+use super::fs::mount::{neutral_mount_attrs_from_linux, validate_linux_propagation};
 use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
 use super::user::{read_user, user_cstr, user_slice};
 
@@ -188,6 +189,12 @@ pub(super) fn sys_fsconfig(fd: u64, cmd: u64, key_ptr: u64, value_ptr: u64, aux:
     }
 }
 
+/// Decode a 64-bit Linux `MOUNT_ATTR_*` mask into neutral attribute bits.
+fn linux_mount_attr_mask(value: u64) -> Result<u32, Errno> {
+    let attrs = u32::try_from(value).map_err(|_| Errno::EINVAL)?;
+    neutral_mount_attrs_from_linux(attrs).map_err(|error| error.as_errno())
+}
+
 /// `fsmount(fs_fd, flags, ms_flags)`: create a detached mount descriptor.
 ///
 /// `ms_flags` carries `MOUNT_ATTR_*` bits, not the classic `MS_*` bits. The
@@ -197,13 +204,17 @@ pub(super) fn sys_fsmount(fs_fd: u64, flags: u64, ms_flags: u64) -> i64 {
     if flags & !fsmount_flags != 0 {
         return Errno::EINVAL.as_i64();
     }
-    let ms_flags = match u32::try_from(ms_flags) {
-        Ok(ms_flags) => ms_flags,
-        Err(_) => return Errno::EINVAL.as_i64(),
+    let neutral_attrs = match linux_mount_attr_mask(ms_flags) {
+        Ok(attrs) => attrs,
+        Err(errno) => return errno.as_i64(),
     };
     let slot = current_slot();
-    match crate::kernel_services::fd::fd_fsmount(slot, fs_fd, flags & fsmount_flags != 0, ms_flags)
-    {
+    match crate::kernel_services::fd::fd_fsmount(
+        slot,
+        fs_fd,
+        flags & fsmount_flags != 0,
+        neutral_attrs,
+    ) {
         Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
         Err(error) => error.as_errno().as_i64(),
     }
@@ -445,22 +456,19 @@ pub(super) fn sys_mount_setattr(dfd: u64, path_ptr: u64, flags: u64, uattr: u64,
     // systemd passes a negative sentinel in `userns_fd` when IDMAP is not
     // requested; Linux only consumes the field together with
     // MOUNT_ATTR_IDMAP, which this kernel rejects as unsupported.
-    const MS_PROPAGATION_MASK: u64 = (1 << 14) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
-    if attr.propagation != 0
-        && (attr.propagation & !MS_PROPAGATION_MASK != 0
-            || (attr.propagation & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20))).count_ones()
-                != 1)
-    {
-        return Errno::EINVAL.as_i64();
+    if let Err(error) = validate_linux_propagation(attr.propagation) {
+        return error.as_errno().as_i64();
     }
     if attr.userns_fd != 0 && attr.attr_set & u64::from(abi_linux::mount::MOUNT_ATTR_IDMAP) != 0 {
         return Errno::EINVAL.as_i64();
     }
-    let Ok(attr_set) = u32::try_from(attr.attr_set) else {
-        return Errno::EINVAL.as_i64();
+    let attr_set = match linux_mount_attr_mask(attr.attr_set) {
+        Ok(attrs) => attrs,
+        Err(errno) => return errno.as_i64(),
     };
-    let Ok(attr_clr) = u32::try_from(attr.attr_clr) else {
-        return Errno::EINVAL.as_i64();
+    let attr_clr = match linux_mount_attr_mask(attr.attr_clr) {
+        Ok(attrs) => attrs,
+        Err(errno) => return errno.as_i64(),
     };
     let recursive = flags & AT_RECURSIVE != 0;
     let slot = current_slot();
@@ -513,324 +521,5 @@ pub(super) fn sys_mount_setattr(dfd: u64, path_ptr: u64, flags: u64, uattr: u64,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use abi_linux::flags::OpenFlags;
-    use abi_linux::mount::{
-        MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOVE_MOUNT_F_EMPTY_PATH,
-        MOVE_MOUNT_T_EMPTY_PATH,
-    };
-    use abi_linux::syscall::nr;
-    use abi_linux::types::Mode;
-    use kernel_core::arch::x86_64::syscall::USER_LIMIT;
-
-    use crate::dispatch::dispatch;
-
-    const SLOT: usize = 0;
-
-    fn setup() {
-        crate::kernel_services::vfs::init().unwrap();
-        crate::kernel_services::vfs::fd_init(SLOT).unwrap();
-    }
-
-    fn cleanup() {
-        crate::kernel_services::vfs::fd_close_all(SLOT);
-        crate::kernel_services::vfs::fd_init(SLOT).unwrap();
-    }
-
-    fn open_dir(path: &str) -> u64 {
-        crate::kernel_services::vfs::open(
-            path,
-            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
-            Mode::new(0o755),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn fsopen_syscall_validates_flags_and_pointer() {
-        let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
-        setup();
-        assert_eq!(
-            dispatch(nr::FSOPEN, 0, 0, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSOPEN, u64::MAX, 0, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        // Invalid flags are rejected before touching the name pointer.
-        assert_eq!(
-            dispatch(nr::FSOPEN, 0, 2, 0, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-        // The fd-level helper covers ENODEV without fabricating user memory.
-        assert_eq!(
-            crate::kernel_services::fd::fd_fsopen(SLOT, "ramfs", false).unwrap_err(),
-            KernelError::DeviceNotFound
-        );
-        cleanup();
-    }
-
-    #[test]
-    fn fsconfig_syscall_handles_errors_create_and_reconfigure() {
-        let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
-        setup();
-        let fs_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "tmpfs", false).unwrap();
-
-        // Invalid user pointers on a valid context.
-        assert_eq!(
-            dispatch(nr::FSCONFIG, fs_fd, 1, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSCONFIG, fs_fd, 0, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::SET_STRING),
-                USER_LIMIT,
-                0,
-                0,
-                0,
-            ),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSCONFIG, fs_fd, 99, 0, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-
-        // CMD_CREATE has no pointer arguments.
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::CMD_CREATE),
-                0,
-                0,
-                0,
-                0,
-            ),
-            0
-        );
-        // A repeated create is accepted (covers the legacy compressed
-        // command number for CMD_RECONFIGURE).
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::CMD_CREATE),
-                0,
-                0,
-                0,
-                0,
-            ),
-            0
-        );
-        // CMD_RECONFIGURE works after create.
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::CMD_RECONFIGURE),
-                0,
-                0,
-                0,
-                0,
-            ),
-            0
-        );
-
-        // Legacy compressed numbering: 5 = create, 6 = reconfigure.
-        let second = crate::kernel_services::fd::fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        assert_eq!(dispatch(nr::FSCONFIG, second, 5, 0, 0, 0, 0), 0);
-        assert_eq!(dispatch(nr::FSCONFIG, second, 6, 0, 0, 0, 0), 0);
-        crate::kernel_services::fd::fd_close(SLOT, second).unwrap();
-
-        crate::kernel_services::fd::fd_close(SLOT, fs_fd).unwrap();
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::CMD_CREATE),
-                0,
-                0,
-                0,
-                0,
-            ),
-            Errno::EBADF.as_i64()
-        );
-        cleanup();
-    }
-
-    #[test]
-    fn fsmount_and_move_mount_roundtrip_through_dispatch() {
-        let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
-        setup();
-        let fs_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "tmpfs", false).unwrap();
-        assert_eq!(
-            dispatch(
-                nr::FSCONFIG,
-                fs_fd,
-                u64::from(fsconfig_abi::CMD_CREATE),
-                0,
-                0,
-                0,
-                0,
-            ),
-            0
-        );
-
-        // Invalid fs descriptor, flags and mount attributes.
-        assert_eq!(
-            dispatch(nr::FSMOUNT, 99, 0, 0, 0, 0, 0),
-            Errno::EBADF.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSMOUNT, fs_fd, 2, 0, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSMOUNT, fs_fd, 0, 0x100, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSMOUNT, fs_fd, 0, 1u64 << 40, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-
-        let attrs = u64::from(MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC);
-        let mfd = dispatch(
-            nr::FSMOUNT,
-            fs_fd,
-            u64::from(FSMOUNT_CLOEXEC),
-            attrs,
-            0,
-            0,
-            0,
-        );
-        assert!(mfd >= 0);
-        let mfd = mfd as u64;
-        assert!(crate::kernel_services::fd::fd_get_cloexec(SLOT, mfd).unwrap());
-
-        // MOVE_MOUNT error paths: invalid source flags, closed source fd,
-        // missing target pointer and bad target pointer.
-        assert_eq!(
-            dispatch(nr::MOVE_MOUNT, mfd, 0, 0, 0, 0x800, 0),
-            Errno::EINVAL.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::MOVE_MOUNT, 99, 0, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(
-                nr::MOVE_MOUNT,
-                99,
-                0,
-                0,
-                0,
-                u64::from(MOVE_MOUNT_F_EMPTY_PATH),
-                0,
-            ),
-            Errno::EBADF.as_i64()
-        );
-        assert_eq!(
-            dispatch(
-                nr::MOVE_MOUNT,
-                mfd,
-                0,
-                0,
-                0,
-                u64::from(MOVE_MOUNT_F_EMPTY_PATH),
-                0,
-            ),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(
-                nr::MOVE_MOUNT,
-                mfd,
-                0,
-                0,
-                USER_LIMIT,
-                u64::from(MOVE_MOUNT_F_EMPTY_PATH),
-                0,
-            ),
-            Errno::EFAULT.as_i64()
-        );
-
-        // Move the detached mount onto an existing directory referenced by
-        // an fd with MOVE_MOUNT_T_EMPTY_PATH.
-        let target_fd = open_dir("/tmp");
-        let move_flags = u64::from(MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH);
-        assert_eq!(
-            dispatch(nr::MOVE_MOUNT, mfd, 0, target_fd, 0, move_flags, 0,),
-            0
-        );
-        let mounts = crate::kernel_services::vfs::mount_table();
-        let mount = mounts
-            .iter()
-            .find(|mount| mount.target() == "/tmp")
-            .expect("mount attached at /tmp");
-        assert!(
-            mount
-                .flags()
-                .contains(crate::kernel_services::fs::MountFlags::NOSUID)
-        );
-        assert!(
-            mount
-                .flags()
-                .contains(crate::kernel_services::fs::MountFlags::NODEV)
-        );
-        assert!(
-            mount
-                .flags()
-                .contains(crate::kernel_services::fs::MountFlags::NOEXEC)
-        );
-
-        // Second move on the same consumed descriptor fails.
-        assert_eq!(
-            dispatch(nr::MOVE_MOUNT, mfd, 0, target_fd, 0, move_flags, 0,),
-            Errno::EINVAL.as_i64()
-        );
-
-        // move_mount with a closed mount fd reports EBADF.
-        crate::kernel_services::fd::fd_close(SLOT, mfd).unwrap();
-        assert_eq!(
-            dispatch(nr::MOVE_MOUNT, mfd, 0, target_fd, 0, move_flags, 0,),
-            Errno::EBADF.as_i64()
-        );
-
-        crate::kernel_services::vfs::umount("/tmp").unwrap();
-        crate::kernel_services::fd::fd_close(SLOT, target_fd).unwrap();
-        crate::kernel_services::fd::fd_close(SLOT, fs_fd).unwrap();
-        cleanup();
-    }
-
-    #[test]
-    fn new_mount_api_probes_report_honest_errors() {
-        // open_tree validates flags and the path pointer; fspick is honestly
-        // unsupported; mount_setattr rejects unknown flags.
-        assert_eq!(
-            dispatch(nr::OPEN_TREE, 0, 0, 0, 0, 0, 0),
-            Errno::EFAULT.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::OPEN_TREE, 0, 0, 0x800, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::FSPICK, 0, 0, 0, 0, 0, 0),
-            Errno::EOPNOTSUPP.as_i64()
-        );
-        assert_eq!(
-            dispatch(nr::MOUNT_SETATTR, u64::MAX, 0, 0, 0, 0, 0),
-            Errno::EINVAL.as_i64()
-        );
-    }
-}
+#[path = "fs/mount_api_tests.rs"]
+mod tests;

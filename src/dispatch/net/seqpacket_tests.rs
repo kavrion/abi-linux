@@ -12,11 +12,12 @@ use abi_linux::syscall::nr;
 use kernel_core::KernelError;
 
 use crate::dispatch::dispatch;
+use crate::dispatch::net::sockopt_uapi::{SO_ACCEPTCONN, SO_DOMAIN, SO_TYPE, SOL_SOCKET};
+use crate::dispatch::net::unix_addr;
 use crate::kernel_services::fd::{
-    POLLHUP, POLLIN, POLLOUT, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_poll, fd_read,
-    fd_status_flags, fd_write,
+    EpollOp, Interest, Readiness, fd_close, fd_close_all, fd_get_cloexec, fd_init, fd_poll,
+    fd_read, fd_status_flags, fd_write,
 };
-use crate::kernel_services::net::{SO_ACCEPTCONN, SO_DOMAIN, SO_TYPE};
 
 use super::tests::scratch;
 use super::*;
@@ -63,8 +64,8 @@ fn bytes(page: u64, offset: usize, length: usize) -> alloc::vec::Vec<u8> {
 }
 
 fn unix_address(page: u64, offset: usize, name: &[u8], abstract_namespace: bool) -> (u64, u32) {
-    let mut raw = [0u8; unix::SOCKADDR_UN_LEN];
-    raw[0..2].copy_from_slice(&unix::AF_UNIX.to_ne_bytes());
+    let mut raw = [0u8; unix_addr::SOCKADDR_UN_LEN];
+    raw[0..2].copy_from_slice(&unix_addr::AF_UNIX.to_ne_bytes());
     let length = if abstract_namespace {
         raw[2] = 0;
         raw[3..3 + name.len()].copy_from_slice(name);
@@ -209,15 +210,18 @@ fn seqpacket_socketpair_boundaries_nonblock_eof_poll_and_epoll() {
         fd_read(0, second, &mut [0u8; 8]).unwrap_err(),
         KernelError::WouldBlock
     );
-    assert_eq!(fd_poll(0, second, POLLIN | POLLOUT), POLLOUT);
+    assert_eq!(
+        fd_poll(0, second, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::WRITABLE
+    );
 
     let epfd = crate::kernel_services::fd::fd_epoll_create(0, false).unwrap();
     crate::kernel_services::fd::fd_epoll_ctl(
         0,
         epfd,
-        crate::kernel_services::fd::EPOLL_CTL_ADD,
+        EpollOp::Add,
         second,
-        POLLIN as u32,
+        Interest::READABLE,
         0x55,
     )
     .unwrap();
@@ -228,7 +232,7 @@ fn seqpacket_socketpair_boundaries_nonblock_eof_poll_and_epoll() {
     assert_eq!(fd_write(0, first, b"second").unwrap(), 6);
     let ready = crate::kernel_services::fd::epoll_collect(0, &state, 8);
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].0 & POLLIN as u32, POLLIN as u32);
+    assert_eq!(ready[0].0, Readiness::READABLE);
     assert_eq!(ready[0].1, 0x55);
 
     let mut small = [0u8; 3];
@@ -243,9 +247,17 @@ fn seqpacket_socketpair_boundaries_nonblock_eof_poll_and_epoll() {
     );
 
     fd_close(0, first).unwrap();
-    let revents = fd_poll(0, second, POLLIN | POLLOUT);
-    assert_ne!(revents & POLLIN, 0, "EOF readable: {revents:#x}");
-    assert_ne!(revents & POLLHUP, 0, "closed peer hangs up: {revents:#x}");
+    let readiness = fd_poll(0, second, Readiness::READABLE | Readiness::WRITABLE);
+    assert!(
+        readiness.contains(Readiness::READABLE),
+        "EOF readable: {}",
+        readiness.bits()
+    );
+    assert!(
+        readiness.contains(Readiness::HANGUP),
+        "closed peer hangs up: {}",
+        readiness.bits()
+    );
     assert_eq!(fd_read(0, second, &mut full).unwrap(), 0);
 
     fd_close(0, second).unwrap();
@@ -301,14 +313,14 @@ fn seqpacket_bind_listen_connect_accept_nonblock_syscalls() {
         dispatch(nr::ACCEPT, server, 0, 0, 0, 0, 0),
         Errno::EAGAIN.as_i64()
     );
-    assert_eq!(fd_poll(0, server, POLLIN), 0);
+    assert_eq!(fd_poll(0, server, Readiness::READABLE), Readiness::NONE);
 
     let client = new_unix_socket(SOCK_SEQPACKET);
     assert_eq!(
         dispatch(nr::CONNECT, client, address, length as u64, 0, 0, 0),
         0
     );
-    assert_eq!(fd_poll(0, server, POLLIN), POLLIN);
+    assert_eq!(fd_poll(0, server, Readiness::READABLE), Readiness::READABLE);
     put_u32(page, ADDRLEN2, 128);
     assert_eq!(
         dispatch(
@@ -341,7 +353,7 @@ fn seqpacket_bind_listen_connect_accept_nonblock_syscalls() {
         fd_status_flags(0, accepted).unwrap(),
         OpenFlags::NONBLOCK.bits()
     );
-    assert_eq!(fd_poll(0, server, POLLIN), 0);
+    assert_eq!(fd_poll(0, server, Readiness::READABLE), Readiness::NONE);
 
     put_u32(page, ADDRLEN, 128);
     assert_eq!(

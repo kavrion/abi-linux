@@ -18,13 +18,17 @@ capabilities = ["linux-compat", "handle-transfer", "coexistent"]
 [adapter]
 crate = "abi-linux"
 feature = "kernel-adapter"
+# Optional Linux userland runtime lives in user_runtime/ behind the
+# `user-runtime` feature (moved from kernel-user).
 optional = true
+# Pending owner signing: no production key is stored in the workspace; the
+# owner must sign the adapter artifact with the managed release key.
 signed = false
 depends = ["kavrion-abi", "kernel-core", "kernel-services"]
 
 [conformance]
-contract_tests = 49
-adapter_tests = 355
+contract_tests = 50
+adapter_tests = 723
 test_commands = [
   "cargo test -p abi-linux --offline -- --test-threads=1",
   "cargo test -p abi-linux --no-default-features --offline -- --test-threads=1",

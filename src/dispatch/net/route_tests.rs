@@ -1,20 +1,21 @@
 //! Host integration tests for the rtnetlink syscall surface.
 
-use crate::kernel_services::net_api::netlink::{
-    self, GENL_HDRLEN, GENL_ID_CTRL, IFLA_IFNAME, NETLINK_GENERIC, NETLINK_ROUTE, NLMSG_DONE,
+use crate::dispatch::net::netlink_uapi::{
+    self, GENL_HDRLEN, GENL_ID_CTRL, IFLA_IFNAME, NETLINK_EXT_ACK, NETLINK_GENERIC,
+    NETLINK_GET_STRICT_CHK, NETLINK_NO_ENOBUFS, NETLINK_PKTINFO, NETLINK_ROUTE, NLMSG_DONE,
     NLMSG_ERROR, NLMSG_HDRLEN, RTM_DELROUTE, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK,
-    RTM_NEWROUTE, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, align,
+    RTM_NEWROUTE, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, SOL_NETLINK, align,
 };
 use abi_linux::Errno;
 use abi_linux::syscall::nr;
 
 use crate::dispatch::dispatch;
+use crate::dispatch::net::sockopt_uapi::{SO_PASSCRED, SOL_SOCKET};
 use crate::dispatch::net::{
     AF_NETLINK, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
     SOCK_RAW,
 };
-use crate::kernel_services::fd::{POLLIN, fd_close, fd_close_all, fd_poll};
-use crate::kernel_services::net::SOL_SOCKET;
+use crate::kernel_services::fd::{Readiness, fd_close, fd_close_all, fd_poll};
 
 use super::tests::scratch;
 
@@ -26,11 +27,6 @@ const MSG_NAME: usize = 384;
 const MSG_IOV: usize = 448;
 const MSG_CONTROL: usize = 512;
 const PAYLOAD: usize = 1024;
-const SOL_NETLINK: u64 = 270;
-const NETLINK_PKTINFO: u64 = 3;
-const NETLINK_NO_ENOBUFS: u64 = 5;
-const NETLINK_EXT_ACK: u64 = 11;
-const NETLINK_GET_STRICT_CHK: u64 = 12;
 
 fn setup() {
     crate::kernel_services::vfs::init().unwrap();
@@ -58,7 +54,7 @@ fn new_netlink(protocol: u32, kind: u64) -> u64 {
 
 fn put_sockaddr_nl(offset: usize, pid: u32, groups: u32) -> (u64, u32) {
     let page = scratch::user_page();
-    let bytes = netlink::encode_sockaddr_nl(pid, groups);
+    let bytes = netlink_uapi::encode_sockaddr_nl(pid, groups);
     scratch::write_bytes(page + offset as u64, &bytes);
     (page + offset as u64, bytes.len() as u32)
 }
@@ -200,7 +196,7 @@ fn netlink_generic_controller_socket_smoke() {
     let mut request = alloc::vec::Vec::new();
     push_msg(&mut request, GENL_ID_CTRL, 0x1 | 0x300 | 0x4, 77, &body);
     assert_eq!(send_to_kernel(fd, &request), request.len() as i64);
-    assert_eq!(fd_poll(0, fd, POLLIN), POLLIN);
+    assert_eq!(fd_poll(0, fd, Readiness::READABLE), Readiness::READABLE);
     let page = scratch::user_page();
     let received = recvmsg(fd, 0, 256, 0);
     assert!(received > 0, "recvmsg: {received}");
@@ -226,7 +222,7 @@ fn netlink_route_dump_ack_peek_and_credentials() {
             nr::SETSOCKOPT,
             fd,
             SOL_SOCKET,
-            crate::kernel_services::net::SO_PASSCRED,
+            SO_PASSCRED,
             page + DATA as u64,
             4,
             0,
@@ -239,12 +235,12 @@ fn netlink_route_dump_ack_peek_and_credentials() {
     let mut request = alloc::vec::Vec::new();
     push_msg(&mut request, RTM_GETLINK, 0x1 | 0x300 | 0x4, 11, &ifi);
     assert_eq!(send_to_kernel(fd, &request), request.len() as i64);
-    assert_eq!(fd_poll(0, fd, POLLIN), POLLIN);
+    assert_eq!(fd_poll(0, fd, Readiness::READABLE), Readiness::READABLE);
 
     // MSG_PEEK|MSG_TRUNC returns the full datagram length without consuming.
     let peek_len = recvmsg(fd, MSG_PEEK | u64::from(MSG_TRUNC), 16, 128);
     assert!(peek_len > 16, "peek len {peek_len}");
-    assert_eq!(fd_poll(0, fd, POLLIN), POLLIN);
+    assert_eq!(fd_poll(0, fd, Readiness::READABLE), Readiness::READABLE);
     let received = recvmsg(fd, 0, 2048, 128);
     assert_eq!(received, peek_len);
     let datagram = read_payload(page, received as usize);
@@ -319,7 +315,10 @@ fn netlink_route_mutations_broadcast_and_wake_poll() {
     let mut request = alloc::vec::Vec::new();
     push_msg(&mut request, RTM_NEWADDR, 0x1 | 0x4, 21, &addr);
     assert_eq!(send_to_kernel(requester, &request), request.len() as i64);
-    assert_eq!(fd_poll(0, subscriber, POLLIN), POLLIN);
+    assert_eq!(
+        fd_poll(0, subscriber, Readiness::READABLE),
+        Readiness::READABLE
+    );
 
     let page = scratch::user_page();
     let received = recvmsg(subscriber, 0, 2048, 128);
@@ -395,7 +394,10 @@ fn netlink_route_mutations_broadcast_and_wake_poll() {
         ]);
         assert_eq!(code, 0, "route add ACK error");
     }
-    assert_eq!(fd_poll(0, subscriber, POLLIN), POLLIN);
+    assert_eq!(
+        fd_poll(0, subscriber, Readiness::READABLE),
+        Readiness::READABLE
+    );
     let event = recvmsg(subscriber, 0, 2048, 0);
     assert!(event > 0);
     let event_messages = parse_messages(&read_payload(page, event as usize));

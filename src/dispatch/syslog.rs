@@ -11,6 +11,7 @@ use abi_linux::Errno;
 use abi_linux::ErrnoExt;
 use abi_linux::caps::CAP_SYSLOG;
 
+use super::io::klog;
 use super::user::user_slice_mut;
 
 /// Linux `SYSLOG_ACTION_*` selectors.
@@ -54,12 +55,12 @@ fn copy_out(ptr: u64, len: u64, bytes: &[u8]) -> i64 {
 pub(super) fn sys_syslog(kind: u64, buf: u64, len: u64) -> i64 {
     match kind {
         ACTION_OPEN | ACTION_CLOSE => 0,
-        ACTION_READ_ALL => copy_out(buf, len, &crate::kernel_services::console::klog::text_all()),
+        ACTION_READ_ALL => copy_out(buf, len, &klog::text_all()),
         ACTION_READ_CLEAR => {
             if !has_syslog_capability() {
                 return Errno::EPERM.as_i64();
             }
-            let text = crate::kernel_services::console::klog::text_all();
+            let text = klog::text_all();
             let result = copy_out(buf, len, &text);
             if result < 0 {
                 return result;
@@ -90,7 +91,7 @@ pub(super) fn sys_syslog(kind: u64, buf: u64, len: u64) -> i64 {
             0
         }
         ACTION_SIZE_BUFFER => crate::kernel_services::console::klog::buffer_size() as i64,
-        ACTION_SIZE_UNREAD => crate::kernel_services::console::klog::text_size() as i64,
+        ACTION_SIZE_UNREAD => klog::text_size() as i64,
         ACTION_READ => {
             let Ok(len) = usize::try_from(len) else {
                 return Errno::EINVAL.as_i64();
@@ -102,7 +103,7 @@ pub(super) fn sys_syslog(kind: u64, buf: u64, len: u64) -> i64 {
                 return Errno::EFAULT.as_i64();
             };
             let mut cursor = READ_CURSOR.lock();
-            match crate::kernel_services::console::klog::read_plain(&mut cursor, buffer) {
+            match klog::read_plain(&mut cursor, buffer) {
                 Ok(read) => read as i64,
                 Err(error) => error.as_errno().as_i64(),
             }

@@ -1,9 +1,10 @@
 //! Time ABI constants and helpers.
 
+pub use crate::structs::{Itimerspec, Itimerval, Timeval};
 pub use kavrion_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
-    Itimerspec, Itimerval, NSEC_PER_SEC, NSEC_PER_SEC_U64, Timeval, USEC_PER_SEC,
+    NSEC_PER_SEC, NSEC_PER_SEC_U64, USEC_PER_SEC,
 };
 pub use kavrion_abi::types::Timespec;
 

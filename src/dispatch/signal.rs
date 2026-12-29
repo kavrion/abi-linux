@@ -9,7 +9,7 @@ use kernel_core::mem::Frame;
 
 use crate::kernel_services::process::SignalWaitInfo;
 use crate::kernel_services::signals::{
-    self as service_signals, MaskOperation, SigAction, action as service_action,
+    self as service_signals, MaskOperation, SigAction, SignalOrigin, action as service_action,
 };
 
 use super::decode_pid;
@@ -114,6 +114,19 @@ pub(super) fn linux_signal(service: u64) -> Option<u64> {
     Some(linux)
 }
 
+/// Translate a neutral signal origin into the Linux `si_code` wire value.
+///
+/// Explicit queued notifications keep the opaque code supplied by the sender;
+/// the remaining origins map to the Linux fixed negative codes.
+pub(super) fn linux_si_code(origin: SignalOrigin) -> i32 {
+    match origin {
+        SignalOrigin::User => abi_linux::signal::SI_USER,
+        SignalOrigin::Queued(code) => code,
+        SignalOrigin::Timer => abi_linux::signal::SI_TIMER,
+        SignalOrigin::ThreadDirected => abi_linux::signal::SI_TKILL,
+    }
+}
+
 /// Translate Linux `sigaction` flags into the compact service flags.
 ///
 /// Only known bits are kept; unknown Linux bits are ignored like the previous
@@ -122,10 +135,10 @@ pub(super) fn translate_sa_flags(linux: u64) -> u64 {
     let linux = linux as u32;
     let mut service = 0u64;
     if linux & linux_action::SA_NOCLDSTOP != 0 {
-        service |= service_action::NO_CLD_STOP;
+        service |= service_action::NO_CHILD_STOP;
     }
     if linux & linux_action::SA_NOCLDWAIT != 0 {
-        service |= service_action::NO_CLD_WAIT;
+        service |= service_action::NO_CHILD_WAIT;
     }
     if linux & linux_action::SA_SIGINFO != 0 {
         service |= service_action::DETAILED_INFO;
@@ -151,10 +164,10 @@ pub(super) fn translate_sa_flags(linux: u64) -> u64 {
 /// Translate compact service action flags back into Linux `sigaction` flags.
 pub(super) fn translate_sa_flags_to_linux(service: u64) -> u64 {
     let mut linux = 0u32;
-    if service & service_action::NO_CLD_STOP != 0 {
+    if service & service_action::NO_CHILD_STOP != 0 {
         linux |= linux_action::SA_NOCLDSTOP;
     }
-    if service & service_action::NO_CLD_WAIT != 0 {
+    if service & service_action::NO_CHILD_WAIT != 0 {
         linux |= linux_action::SA_NOCLDWAIT;
     }
     if service & service_action::DETAILED_INFO != 0 {
@@ -220,7 +233,7 @@ pub(super) fn signal_wait_siginfo(info: SignalWaitInfo) -> [u8; SIGINFO_SIZE] {
     let mut bytes = [0u8; SIGINFO_SIZE];
     put_i32(&mut bytes, 0, i32::try_from(info.signal).unwrap_or(0));
     put_i32(&mut bytes, 4, 0);
-    put_i32(&mut bytes, 8, info.code);
+    put_i32(&mut bytes, 8, linux_si_code(info.origin));
     put_u32(&mut bytes, 16, info.pid);
     put_u32(&mut bytes, 20, info.uid);
     put_u64(&mut bytes, 24, info.value);
@@ -264,7 +277,7 @@ pub(super) fn signalfd_event_encode(
         event.signal.min(service_signals::REALTIME_MAX) as u32,
     );
     put_i32(buffer, 4, 0);
-    put_i32(buffer, 8, event.code);
+    put_i32(buffer, 8, linux_si_code(event.origin));
     put_u32(buffer, 12, event.pid);
     put_u32(buffer, 16, event.uid);
     put_i32(buffer, 20, -1);
@@ -307,7 +320,7 @@ fn record_queued_siginfo(target_pid: u64, signal: u64, code: i32, value: u64) ->
         target.slot,
         signal,
         crate::kernel_services::fd::QueuedSiginfo {
-            code,
+            origin: SignalOrigin::Queued(code),
             pid: sender_pid,
             uid: sender_uid,
             value,
@@ -531,11 +544,14 @@ const STACK_T_SIZE: usize = 24;
 const MINSIGSTKSZ: u64 = 2048;
 /// `SS_ONSTACK`: the process is currently executing on its alternate stack.
 const SS_ONSTACK: u32 = 1;
+/// `SS_DISABLE`: alternate stack disabled (`stack_t.ss_flags` on x86_64).
+const SS_DISABLE: u32 = 2;
 
 fn encode_stack_t(stack: &crate::kernel_services::process::AltStack) -> [u8; STACK_T_SIZE] {
     let mut bytes = [0u8; STACK_T_SIZE];
     bytes[0..8].copy_from_slice(&stack.sp.to_le_bytes());
-    bytes[8..12].copy_from_slice(&(stack.flags as i32).to_le_bytes());
+    let flags = if stack.is_disabled() { SS_DISABLE } else { 0 };
+    bytes[8..12].copy_from_slice(&(flags as i32).to_le_bytes());
     bytes[16..24].copy_from_slice(&stack.size.to_le_bytes());
     bytes
 }
@@ -564,12 +580,10 @@ pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
         let sp = read_le_u64(bytes, 0);
         let flags = read_le_i32(bytes, 8) as u32;
         let size = read_le_u64(bytes, 16);
-        if flags & !(SS_ONSTACK | crate::kernel_services::process::ALTSTACK_SS_DISABLE) != 0
-            || flags & SS_ONSTACK != 0
-        {
+        if flags & !(SS_ONSTACK | SS_DISABLE) != 0 || flags & SS_ONSTACK != 0 {
             return Errno::EINVAL.as_i64();
         }
-        if flags & crate::kernel_services::process::ALTSTACK_SS_DISABLE != 0 {
+        if flags & SS_DISABLE != 0 {
             Some(crate::kernel_services::process::AltStack::disabled())
         } else {
             if size < MINSIGSTKSZ {
@@ -578,7 +592,7 @@ pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
             if sp == 0 || sp.checked_add(size).is_none() {
                 return Errno::EINVAL.as_i64();
             }
-            Some(crate::kernel_services::process::AltStack { sp, size, flags: 0 })
+            Some(crate::kernel_services::process::AltStack::new(sp, size))
         }
     };
     if old_ss_ptr != 0 {
@@ -751,3 +765,6 @@ pub(super) fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
         Err(error) => error.as_errno().as_i64(),
     }
 }
+
+#[cfg(test)]
+mod altstack_tests;

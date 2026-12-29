@@ -4,15 +4,13 @@ use abi_linux::structs::Timespec;
 use abi_linux::time::CLOCK_REALTIME;
 
 use crate::kernel_services::fd::{
-    EPOLL_CTL_ADD, EPOLL_CTL_MOD, POLLIN, TimerfdCreateFlags, TimerfdSetFlags, epoll_collect,
-    fd_close, fd_close_all, fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_init, fd_read,
+    EpollOp, Interest, Readiness, TimerfdCreateFlags, TimerfdSetFlags, epoll_collect, fd_close,
+    fd_close_all, fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_init, fd_read,
     fd_socket_install, fd_timerfd_create, fd_timerfd_object, fd_write,
 };
 use crate::kernel_services::net::{NetSocket, UnixSocket};
 
 const SLOT: usize = 0;
-const EPOLLET: u32 = 0x8000_0000;
-const EPOLLONESHOT: u32 = 0x4000_0000;
 
 fn setup() {
     crate::kernel_services::vfs::init().unwrap();
@@ -44,13 +42,16 @@ fn epoll_et_timerfd_rearms_after_read() {
     fd_epoll_ctl(
         SLOT,
         epfd,
-        EPOLL_CTL_ADD,
+        EpollOp::Add,
         timer,
-        POLLIN as u32 | EPOLLET,
+        Interest::READABLE | Interest::EDGE_TRIGGERED,
         0x71,
     )
     .unwrap();
-    assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x71)]);
+    assert_eq!(
+        epoll_collect(SLOT, &state, 4),
+        [(Readiness::READABLE, 0x71)]
+    );
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
 
     let mut count = [0u8; 8];
@@ -59,7 +60,10 @@ fn epoll_et_timerfd_rearms_after_read() {
     // the edge interest for the next expiration.
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
     object.settime(absolute, past, Timespec::ZERO).unwrap();
-    assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x71)]);
+    assert_eq!(
+        epoll_collect(SLOT, &state, 4),
+        [(Readiness::READABLE, 0x71)]
+    );
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
 
     fd_close(SLOT, timer).unwrap();
@@ -80,28 +84,34 @@ fn epoll_et_socket_cycles_and_drains_without_spurious_edges() {
     fd_epoll_ctl(
         SLOT,
         epfd,
-        EPOLL_CTL_ADD,
+        EpollOp::Add,
         read_fd,
-        POLLIN as u32 | EPOLLET | EPOLLONESHOT,
+        Interest::READABLE | Interest::EDGE_TRIGGERED | Interest::ONESHOT,
         0x91,
     )
     .unwrap();
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
 
     fd_write(SLOT, write_fd, b"abc").unwrap();
-    assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x91)]);
+    assert_eq!(
+        epoll_collect(SLOT, &state, 4),
+        [(Readiness::READABLE, 0x91)]
+    );
     // One-shot disarm: the readable socket is not reported again.
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
     fd_epoll_ctl(
         SLOT,
         epfd,
-        EPOLL_CTL_MOD,
+        EpollOp::Modify,
         read_fd,
-        POLLIN as u32 | EPOLLET,
+        Interest::READABLE | Interest::EDGE_TRIGGERED,
         0x92,
     )
     .unwrap();
-    assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x92)]);
+    assert_eq!(
+        epoll_collect(SLOT, &state, 4),
+        [(Readiness::READABLE, 0x92)]
+    );
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
 
     let mut data = [0u8; 3];
@@ -109,7 +119,10 @@ fn epoll_et_socket_cycles_and_drains_without_spurious_edges() {
     assert_eq!(&data, b"abc");
     assert!(epoll_collect(SLOT, &state, 4).is_empty());
     fd_write(SLOT, write_fd, b"z").unwrap();
-    assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x92)]);
+    assert_eq!(
+        epoll_collect(SLOT, &state, 4),
+        [(Readiness::READABLE, 0x92)]
+    );
 
     fd_close(SLOT, read_fd).unwrap();
     fd_close(SLOT, write_fd).unwrap();
