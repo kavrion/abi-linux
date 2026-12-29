@@ -42,7 +42,7 @@ fija el comportamiento.
 | Saber qué está implementado y qué falta | `estado.md` | `tecnica.md` §7 |
 | Ver un layout, un número o una traducción | `tecnica.md` §3 | `../src/convert.rs`, `../src/personality.rs`, `../src/structs.rs` |
 | Añadir un errno, flag, struct o syscall Linux | `estructura.md` §4 | Tests del módulo afectado |
-| Revisar coexistencia multi-ABI y compatibilidad | `tecnica.md` §3.12 y §5 | `../src/personality.rs`, `../../kernel/src/abi.rs` |
+| Revisar coexistencia multi-ABI y compatibilidad | `tecnica.md` §3.12 y §5 | `../src/personality.rs`, `repos/kernel/src/abi.rs` |
 | Saber qué falta o qué es deuda | `estado.md` | `tecnica.md` §7 |
 
 Regla de lectura: este índice orienta; `contrato.md` resume la frontera pública
@@ -91,7 +91,7 @@ sincronizado (50/723).
 | ¿Qué identidad ve el userland Linux y qué viene de Kavrion? | `tecnica.md` §3.2 | [`../src/identity.rs`](../src/identity.rs) | `identity_stays_linux_compatible_while_naming_kavrion` |
 | ¿Dónde están las constantes de la API nueva de montaje? | `tecnica.md` §3.7 | [`../src/mount.rs`](../src/mount.rs) | `mount_attr_layout_matches_linux`, `mount_attribute_bits_match_neutral_contract` |
 | ¿Qué hago si cambio un struct existente? | `estructura.md` §6 | `../src/structs.rs` | Tests de `size_of`/`offset_of` del módulo |
-| ¿Por qué `abi-linux` se separa de native y cómo se activa el adaptador? | `estructura.md` §7, `estado.md` | [`../Cargo.toml`](../Cargo.toml), [`../../kernel/src/abi.rs`](../../kernel/src/abi.rs) | `cargo test -p abi-linux --offline`, `cargo check -p abi-linux --no-default-features --offline` |
+| ¿Por qué `abi-linux` se separa de native y cómo se activa el adaptador? | `estructura.md` §7, `estado.md` | [`../Cargo.toml`](../Cargo.toml), [`repos/kernel/src/abi.rs`](../../kernel/src/abi.rs) | `cargo test -p abi-linux --offline`, `cargo check -p abi-linux --no-default-features --offline` |
 
 ## Mapa de módulos y entry points
 
@@ -230,22 +230,24 @@ Linux a través de `kernel` y del userland del perfil compat.
 - Los tests del dispatcher activan la feature `test-support` de `kernel-services`
   (dev-dependency) para acceder a sus helpers de prueba sin afectar al build
   normal; `lib.rs` hace `pub use kernel_services` con `kernel-adapter`.
-- Tablas wire de protocolo que siguen siendo codecs locales de sus crates, no
-  capas de personalidad ni deuda de ABI de userspace:
-  - `kernel-net`: `linux_errno` en `netlink/route/wire.rs` y tablas numéricas
-    rtnetlink privadas en `netlink/route.rs` (sin API pública; la API neutral
-    es `kernel_net::network` y `network/convert.rs` traduce).
-  - `kernel-fs`: `wire_error`/`map_wire_error` en `ninep/proto.rs` traducen
-    `Rlerror` de 9P2000.L (protocolo 9P).
+- Codecs de wire de protocolo que no son deuda de ABI de userspace:
+  - netlink: la uAPI y el codec rtnetlink (`linux_errno`) viven en
+    `repos/abi-linux/src/dispatch/net/netlink_uapi.rs` y
+    `repos/abi-linux/src/dispatch/net/netlink/route/wire.rs`; el inventario
+    neutral y su API pública quedan en `repos/net/src/netlink/route.rs`
+    (`kernel_net::network` y `network/convert.rs` traducen).
+  - `kernel-fs`: `wire_error`/`map_wire_error` en `repos/fs/src/ninep/proto.rs`
+    traducen `Rlerror` de 9P2000.L (protocolo 9P).
 - Deuda restante honesta: `abi-linux.toml` `signed=false` (sin clave del
   propietario en el workspace); faltan `Rusage`, `SigAction` y `SigSet` en
-  `structs.rs`; `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs`
-  conservan fallback mínimo neutral para tests nativos; `services/src/fd/
-  mount.rs` y comentarios residuales; `repos/tests/userland/compositor.rs` usa
-  constantes DRM antiguas (fuera de workspace tests); el wrapper
-  `dynamic::plan_main(&Elf64Header)`/`ElfError` en services lo usa
-  `dispatch/mm.rs`; `core/policy.rs` default `AllowUser` (nativo instala
-  `Strict`). Los servicios/servidores KNA-1 nativos completos (`TASK_SPAWN`,
+  `structs.rs`; `repos/fs/src/sysfs/fallback.rs` y
+  `repos/fs/src/devfs/catalog.rs` conservan fallback mínimo neutral para tests
+  nativos; `repos/services/src/fd/mount.rs` y comentarios residuales;
+  `repos/tests/userland/compositor.rs` usa constantes DRM antiguas (fuera de
+  workspace tests); el wrapper `dynamic::plan_main(&Elf64Header)`/`ElfError` de
+  `repos/services/src/dynamic/mod.rs` lo usa `dispatch/mm.rs`; default
+  `AllowUser` en `repos/core/src/policy.rs` (nativo instala `Strict`). Los
+  servicios/servidores KNA-1 nativos completos (`TASK_SPAWN`,
   transferencia de handles IPC, VM shared/reserve/guard/parcial, timers
   wait-queue), el userland ring3 nativo, ARM/aarch64 y microkernel siguen
   pendientes.
@@ -266,11 +268,12 @@ Dentro del workspace, por nombre:
   contrato neutral `kavrion-abi` y KNA-1.
 - [`../../abi-native/docs/README.md`](../../abi-native/docs/README.md):
   personalidad nativa por defecto, sin dependencia de `abi-linux`.
-- [`../../kernel/src/abi.rs`](../../kernel/src/abi.rs): registro y enrutado de
+- [`repos/kernel/src/abi.rs`](../../kernel/src/abi.rs): registro y enrutado de
   personalidades en la composición del kernel.
-- [`../../net/src/netlink/route/wire.rs`](../../net/src/netlink/route/wire.rs)
-  y [`../../fs/src/ninep/proto.rs`](../../fs/src/ninep/proto.rs):
-  tablas locales de `errno` de wire documentadas como deuda.
+- [`../src/dispatch/net/netlink/wire.rs`](../src/dispatch/net/netlink/wire.rs),
+  [`../src/dispatch/net/netlink_uapi.rs`](../src/dispatch/net/netlink_uapi.rs)
+  y [`../../fs/src/ninep/proto.rs`](../../fs/src/ninep/proto.rs): codecs y
+  tablas locales de `errno` de wire (netlink y 9P2000.L).
 - [`docs/estado-y-roadmap.md`](../../../docs/estado-y-roadmap.md),
   [`docs/estructura.md`](../../../docs/estructura.md) y
   [`docs/build-y-pruebas.md`](../../../docs/build-y-pruebas.md): estado,
