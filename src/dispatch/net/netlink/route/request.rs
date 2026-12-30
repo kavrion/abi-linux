@@ -17,6 +17,9 @@ use crate::dispatch::net::netlink_uapi::{
 };
 
 use super::super::wire::{NetlinkMessage, NlMsgFlags};
+use super::linux::{
+    family_from_wire, family_to_wire, link_flags_from_wire, link_flags_to_wire, scope_from_wire,
+};
 use super::route_request::{
     handle_del_neighbor, handle_del_route, handle_get_neighbor, handle_get_route,
     handle_new_neighbor, handle_new_route,
@@ -155,7 +158,7 @@ fn handle_get_addr(
         let snapshot = route_snapshot();
         for addr in &snapshot.addrs {
             if let Some(ifa) = filter {
-                if ifa.family != AF_UNSPEC && addr.address.family() != ifa.family {
+                if ifa.family != AF_UNSPEC && family_to_wire(addr.address.family()) != ifa.family {
                     continue;
                 }
                 if ifa.index != 0 && addr.ifindex != ifa.index {
@@ -184,12 +187,17 @@ fn handle_get_addr(
     }
     let wanted = match attr_payload(&attrs, IFA_LOCAL).or_else(|| attr_payload(&attrs, IFA_ADDRESS))
     {
-        Some(bytes) => Some(RouteIp::from_bytes(ifa.family, bytes)?),
+        Some(bytes) => {
+            let family =
+                family_from_wire(ifa.family).ok_or(KernelError::AddressFamilyNotSupported)?;
+            Some(RouteIp::from_bytes(family, bytes)?)
+        }
         None => None,
     };
     let found = snapshot.addrs.iter().find(|entry| {
         let index_ok = ifa.index == 0 || entry.ifindex == ifa.index;
-        let family_ok = ifa.family == AF_UNSPEC || entry.address.family() == ifa.family;
+        let family_ok =
+            ifa.family == AF_UNSPEC || family_to_wire(entry.address.family()) == ifa.family;
         let prefix_ok = ifa.prefix_len == 0 || entry.prefix_len == ifa.prefix_len;
         let address_ok = match wanted {
             Some(address) => entry.address == address,
@@ -234,17 +242,18 @@ fn handle_set_link(message: &NetlinkMessage<'_>) -> KernelResult<()> {
     if ifi.change & !LOOPBACK_CHANGE_MASK != 0 {
         return Err(KernelError::OperationNotSupported);
     }
-    let mut new_flags = (link.flags & !ifi.change) | (ifi.flags & ifi.change);
+    let current_flags = link_flags_to_wire(link.flags);
+    let mut new_flags = (current_flags & !ifi.change) | (ifi.flags & ifi.change);
     let is_loopback = link.kind == DEFAULT_LOOPBACK_KIND;
     if is_loopback {
-        new_flags |= link.flags & IFF_LOOPBACK;
+        new_flags |= current_flags & IFF_LOOPBACK;
         if new_flags & IFF_UP != 0 {
             new_flags |= IFF_RUNNING;
         } else {
             new_flags &= !IFF_RUNNING;
         }
     }
-    apply_link_flags(link.ifindex, new_flags, is_loopback)
+    apply_link_flags(link.ifindex, link_flags_from_wire(new_flags), is_loopback)
 }
 
 fn handle_new_addr(message: &NetlinkMessage<'_>) -> KernelResult<()> {
@@ -289,6 +298,7 @@ fn build_addr_request(
     if ifa.family != AF_INET && ifa.family != AF_INET6 {
         return Err(KernelError::AddressFamilyNotSupported);
     }
+    let family = family_from_wire(ifa.family).ok_or(KernelError::AddressFamilyNotSupported)?;
     let address_bytes = match attr_payload(attrs, IFA_LOCAL) {
         Some(bytes) => bytes,
         None => match attr_payload(attrs, IFA_ADDRESS) {
@@ -296,7 +306,7 @@ fn build_addr_request(
             None => return Err(KernelError::InvalidArgument),
         },
     };
-    let address = RouteIp::from_bytes(ifa.family, address_bytes)?;
+    let address = RouteIp::from_bytes(family, address_bytes)?;
     if ifa.prefix_len > address.prefix_limit() {
         return Err(KernelError::InvalidArgument);
     }
@@ -312,7 +322,7 @@ fn build_addr_request(
         ifindex: ifa.index,
         address,
         prefix_len: ifa.prefix_len,
-        scope: ifa.scope,
+        scope: scope_from_wire(ifa.scope),
         flags: ifa.flags,
         label,
         broadcast,

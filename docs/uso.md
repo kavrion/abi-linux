@@ -12,12 +12,13 @@ cargo check -p abi-linux --offline
 cargo check -p abi-linux --no-default-features --offline
 ```
 
-La suite de host suma **773 tests** con el default (`kernel-adapter` +
+La suite de host suma **811 tests** con el default (`kernel-adapter` +
 `user-runtime`): 50 de contrato Linux (incluidos los 2 de `seccomp::abi`) +
-723 de adaptador (dispatcher, motor seccomp, `signal_frame`, `security_uapi`,
+761 de adaptador (dispatcher, motor seccomp, `signal_frame`, `security_uapi`,
 `linux_views`, `linux_entry`, `user_runtime` y tests movidos de servicios/fs/
 net/gfx). Con `--no-default-features` quedan los **50 tests** del contrato
-standalone.
+standalone. El manifiesto `abi-linux.toml` declara `contract_tests=50` y
+`adapter_tests=761`.
 
 El paquete se llama `abi-linux` y se importa como `abi_linux`. Depende de
 `kavrion-abi` siempre; `kernel-core` y `kernel-services` son dependencias
@@ -63,4 +64,8 @@ feature `abi-linux` (el `xtask uefi` y el perfil Arch-compat compilan con
 userland nativo KNA-1 sobre `kavrion-abi`; el runtime Linux se movió a
 `abi_linux::user_runtime` (feature `user-runtime`). El repo incluye
 `abi-linux.toml` y `PKGBUILD` (`kavrion-abi-linux`) para el paquete instalable.
-Clona el workspace completo para compilar.
+Validación local vigente del workspace (2026-12-29): 3067 tests passed / 0
+failed / 1 ignored, `fmt`/clippy host, bare-metal y UEFI OK, builds native-only
+y UEFI release OK, `cargo tree` default sin `abi-linux` y
+`repos/packaging/tests/run.sh` OK; sin QEMU/libvirt/E2E/ISO/`xtask image`/
+`mkxiso`/`xpm`/`xpkg`/`xpm-aur`. Clona el workspace completo para compilar.

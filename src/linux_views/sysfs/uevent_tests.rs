@@ -87,9 +87,10 @@ fn parser_accepts_actions_uuids_and_arguments() {
     assert_eq!(parsed.action, UeventAction::Change);
     assert_eq!(parsed.uuid, Some(TTYS0_UUID));
 
-    for action in UeventAction::ALL {
-        assert_eq!(UeventAction::parse(action.as_str()), Some(action));
-        let parsed = parse(action.as_str().as_bytes()).expect("action");
+    for action in ALL_ACTIONS {
+        let name = action_name(action);
+        assert_eq!(parse_action(name), Some(action));
+        let parsed = parse(name.as_bytes()).expect("action");
         assert_eq!(parsed.action, action);
     }
 }
@@ -245,7 +246,7 @@ fn other_uevent_nodes_are_writable_too() {
         let events = EVENTS.lock().expect("events lock");
         assert_eq!(events.len(), 1);
         let event = &events[0];
-        assert_eq!(event.action, UeventAction::parse(action).expect("action"));
+        assert_eq!(event.action, parse_action(action).expect("action"));
         assert_eq!(event.devpath, devpath);
         assert_eq!(event.subsystem, subsystem);
         assert_eq!(event.devname, devname);

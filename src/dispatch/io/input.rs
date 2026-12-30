@@ -14,7 +14,7 @@ use crate::kernel_services::gfx_api::input::{EventType, InputEvent};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::kernel_services::input::{
-    AbsInfo, InputDeviceOps, InputEventCodec, InputInfo, MT_SLOTS, TimestampClock, set_event_codec,
+    AxisInfo, InputDeviceInfo, InputDeviceOps, InputEventCodec, TimestampClock, set_event_codec,
     set_ioctl_hook,
 };
 
@@ -24,102 +24,8 @@ mod hid;
 #[cfg(test)]
 mod tests;
 
-/// Size of one Linux `input_event` on x86_64.
-pub const INPUT_EVENT_BYTES: usize = 24;
-/// Size of Linux `struct input_absinfo`.
-pub const INPUT_ABSINFO_BYTES: usize = 24;
-/// `EV_VERSION` reported by `EVIOCGVERSION`.
-pub const EV_VERSION: i32 = 0x0001_0001;
-/// Maximum FF effect payload bytes accepted by `EVIOCSFF`.
-pub const FF_EFFECT_BYTES: usize = 48;
-/// Maximum string/bitmap buffer processed by one ioctl request.
-pub const STRING_IOCTL_MAX: usize = 256;
-/// `EV_MAX` accepted by `EVIOCGBIT`.
-pub const EV_MAX: u16 = 0x1f;
-/// `CLOCK_REALTIME` selector for `EVIOCSCLOCKID`.
-pub const CLOCK_REALTIME: i32 = 0;
-/// `CLOCK_MONOTONIC` selector for `EVIOCSCLOCKID`.
-pub const CLOCK_MONOTONIC: i32 = 1;
-/// `_IOC_READ`.
-const IOC_READ: u32 = 2;
-/// `_IOC_WRITE`.
-const IOC_WRITE: u32 = 1;
-/// evdev ioctl type (`'E'`).
-const EVDEV_IOC_TYPE: u8 = b'E';
-
-/// Linux `EV_*` event type numbers.
-pub const EV_SYN: u16 = 0x00;
-pub const EV_KEY: u16 = 0x01;
-pub const EV_REL: u16 = 0x02;
-pub const EV_ABS: u16 = 0x03;
-pub const EV_MSC: u16 = 0x04;
-pub const EV_SW: u16 = 0x05;
-pub const EV_LED: u16 = 0x11;
-pub const EV_SND: u16 = 0x12;
-pub const EV_REP: u16 = 0x14;
-pub const EV_FF: u16 = 0x15;
-
-/// Encode `_IOC(dir, 'E', nr, size)` for x86_64 Linux.
-pub const fn ev_ioc(dir: u32, nr: u8, size: usize) -> u32 {
-    ((dir & 3) << 30)
-        | ((EVDEV_IOC_TYPE as u32) << 8)
-        | (nr as u32)
-        | (((size as u32) & 0x3fff) << 16)
-}
-
-pub const EVIOCGVERSION: u32 = ev_ioc(IOC_READ, 0x01, 4);
-pub const EVIOCGID: u32 = ev_ioc(IOC_READ, 0x02, 8);
-pub const EVIOCGREP: u32 = ev_ioc(IOC_READ, 0x03, 8);
-pub const EVIOCSREP: u32 = ev_ioc(IOC_WRITE, 0x03, 8);
-pub const EVIOCGMTSLOTS: u32 = ev_ioc(IOC_READ, 0x0a, 8);
-pub const EVIOCSFF: u32 = ev_ioc(IOC_WRITE, 0x80, FF_EFFECT_BYTES);
-pub const EVIOCRMFF: u32 = ev_ioc(IOC_WRITE, 0x81, 4);
-pub const EVIOCGEFFECTS: u32 = ev_ioc(IOC_READ, 0x84, 4);
-pub const EVIOCGNAME_256: u32 = ev_ioc(IOC_READ, 0x06, 256);
-pub const EVIOCGPHYS_256: u32 = ev_ioc(IOC_READ, 0x07, 256);
-pub const EVIOCGUNIQ_256: u32 = ev_ioc(IOC_READ, 0x08, 256);
-pub const EVIOCGPROP_32: u32 = ev_ioc(IOC_READ, 0x09, 32);
-pub const EVIOCGKEY_96: u32 = ev_ioc(IOC_READ, 0x18, 96);
-pub const EVIOCGLED_16: u32 = ev_ioc(IOC_READ, 0x19, 16);
-pub const EVIOCGSND_16: u32 = ev_ioc(IOC_READ, 0x1a, 16);
-pub const EVIOCGSW_16: u32 = ev_ioc(IOC_READ, 0x1b, 16);
-pub const EVIOCGBIT_EV: u32 = ev_ioc(IOC_READ, 0x20, 4);
-pub const EVIOCGBIT_KEY: u32 = ev_ioc(IOC_READ, 0x21, 96);
-pub const EVIOCGBIT_REL: u32 = ev_ioc(IOC_READ, 0x22, 8);
-pub const EVIOCGBIT_ABS: u32 = ev_ioc(IOC_READ, 0x23, 8);
-pub const EVIOCGBIT_MSC: u32 = ev_ioc(IOC_READ, 0x24, 4);
-pub const EVIOCGBIT_SW: u32 = ev_ioc(IOC_READ, 0x25, 4);
-pub const EVIOCGBIT_LED: u32 = ev_ioc(IOC_READ, 0x31, 8);
-pub const EVIOCGBIT_SND: u32 = ev_ioc(IOC_READ, 0x32, 4);
-pub const EVIOCGABS_X: u32 = ev_ioc(IOC_READ, 0x40, 24);
-pub const EVIOCSABS_X: u32 = ev_ioc(IOC_WRITE, 0xc0, 24);
-pub const EVIOCGRAB: u32 = ev_ioc(IOC_WRITE, 0x90, 4);
-/// Linux has no separate ungrab request: `EVIOCGRAB` with a zero argument.
-pub const EVIOCUNGRAB: u32 = EVIOCGRAB;
-pub const EVIOCSCLOCKID: u32 = ev_ioc(IOC_WRITE, 0xa0, 4);
-
-/// x86_64 Linux `struct input_event` (24 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InputEventUapi {
-    pub sec: i64,
-    pub usec: i64,
-    pub type_: u16,
-    pub code: u16,
-    pub value: i32,
-}
-
-/// x86_64 Linux `struct input_absinfo` (24 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InputAbsInfoUapi {
-    pub value: i32,
-    pub minimum: i32,
-    pub maximum: i32,
-    pub fuzz: i32,
-    pub flat: i32,
-    pub resolution: i32,
-}
+mod uapi;
+pub(crate) use uapi::*;
 
 /// Translate a neutral event kind to the Linux `EV_*` type number.
 fn event_type_from_kind(kind: EventType) -> u16 {
@@ -155,6 +61,23 @@ fn kind_from_event_type(event_type: u16) -> Option<EventType> {
     }
 }
 
+/// Translate a neutral event code to the Linux code space at the ABI boundary.
+fn event_code_to_linux(kind: EventType, code: u16) -> u16 {
+    match kind {
+        EventType::Key | EventType::Button => hid::neutral_key_to_linux(code),
+        _ => code,
+    }
+}
+
+/// Translate a Linux event code to the neutral hardware code space.
+fn event_code_from_linux(event_type: u16, code: u16) -> u16 {
+    if event_type == EV_KEY {
+        hid::linux_key_to_neutral(code)
+    } else {
+        code
+    }
+}
+
 /// Encode one neutral event into the Linux `input_event` layout.
 pub fn encode_event(event: &InputEvent, clock: TimestampClock, out: &mut [u8]) -> bool {
     if out.len() < INPUT_EVENT_BYTES {
@@ -166,10 +89,11 @@ pub fn encode_event(event: &InputEvent, clock: TimestampClock, out: &mut [u8]) -
             .sec
             .saturating_add(kernel_core::time::realtime_epoch()),
     };
+    let code = event_code_to_linux(event.kind, event.code);
     out[0..8].copy_from_slice(&seconds.to_le_bytes());
     out[8..16].copy_from_slice(&event.usec.to_le_bytes());
     out[16..18].copy_from_slice(&event_type_from_kind(event.kind).to_le_bytes());
-    out[18..20].copy_from_slice(&event.code.to_le_bytes());
+    out[18..20].copy_from_slice(&code.to_le_bytes());
     out[20..24].copy_from_slice(&event.value.to_le_bytes());
     true
 }
@@ -180,8 +104,9 @@ pub fn decode_event(data: &[u8]) -> Option<InputEvent> {
         return None;
     }
     let type_ = u16::from_le_bytes([data[16], data[17]]);
-    let code = u16::from_le_bytes([data[18], data[19]]);
+    let raw_code = u16::from_le_bytes([data[18], data[19]]);
     let value = i32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+    let code = event_code_from_linux(type_, raw_code);
     Some(InputEvent::raw(type_, code, value))
 }
 
@@ -193,14 +118,23 @@ fn event_codec() -> InputEventCodec {
     }
 }
 
-/// Install the Linux event codec and evdev ioctl hook in the service layer.
-pub(crate) fn install_hooks() {
-    set_event_codec(event_codec());
-    set_ioctl_hook(dispatch_ioctl);
+/// Install the Linux input node numbers and firmware path policy.
+pub(crate) fn install_device_policy() {
+    crate::kernel_services::input::set_node_numbers(
+        crate::linux_views::uapi::INPUT_MAJOR,
+        crate::linux_views::uapi::INPUT_MINOR_BASE,
+    );
     firmware::install_linux_firmware_paths();
 }
 
-fn encode_abs(info: AbsInfo) -> InputAbsInfoUapi {
+/// Install the Linux event codec and evdev ioctl hook in the service layer.
+pub(crate) fn install_hooks() {
+    install_device_policy();
+    set_event_codec(event_codec());
+    set_ioctl_hook(dispatch_ioctl);
+}
+
+fn encode_abs(info: AxisInfo) -> InputAbsInfoUapi {
     InputAbsInfoUapi {
         value: info.value,
         minimum: info.minimum,
@@ -211,8 +145,8 @@ fn encode_abs(info: AbsInfo) -> InputAbsInfoUapi {
     }
 }
 
-fn decode_abs(info: InputAbsInfoUapi) -> AbsInfo {
-    AbsInfo {
+fn decode_abs(info: InputAbsInfoUapi) -> AxisInfo {
+    AxisInfo {
         value: info.value,
         minimum: info.minimum,
         maximum: info.maximum,
@@ -234,9 +168,10 @@ fn write_bytes(arg: u64, data: &[u8]) -> KernelResult<i64> {
     if data.is_empty() {
         return Ok(0);
     }
-    let target = crate::kernel_services::user_mem::user_slice_mut(arg, data.len())
+    let mut target = crate::kernel_services::user_mem::user_slice_mut(arg, data.len())
         .ok_or(KernelError::Fault)?;
     target.copy_from_slice(data);
+    target.commit()?;
     Ok(0)
 }
 
@@ -247,21 +182,9 @@ fn require_dir(dir: u32, expected: u32) -> KernelResult<()> {
     Ok(())
 }
 
-fn copy_string(source: &[u8], dir: u32, size: usize, arg: u64) -> KernelResult<i64> {
-    require_dir(dir, IOC_READ)?;
-    if size == 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let len = size.min(STRING_IOCTL_MAX);
-    let mut buffer = vec![0u8; len];
-    let copy = source.len().min(len.saturating_sub(1));
-    buffer[..copy].copy_from_slice(&source[..copy]);
-    write_bytes(arg, &buffer)
-}
-
-fn copy_bitmap(
+fn copy_string(
     source: &[u8],
-    source_len: usize,
+    max_bytes: usize,
     dir: u32,
     size: usize,
     arg: u64,
@@ -270,11 +193,69 @@ fn copy_bitmap(
     if size == 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let max_len = source.len();
-    let len = size.min(max_len);
+    let len = size.min(STRING_IOCTL_MAX);
     let mut buffer = vec![0u8; len];
-    let copy = source_len.min(source.len()).min(len);
+    let available = source.len().min(max_bytes.saturating_sub(1));
+    let copy = available.min(len.saturating_sub(1));
     buffer[..copy].copy_from_slice(&source[..copy]);
+    write_bytes(arg, &buffer)
+}
+
+/// Pack a dynamically-sized neutral bitmap into a zero-padded Linux uAPI
+/// bitmap, truncating at the Linux type limit and request size.
+fn copy_linux_bitmap(
+    source: &[u8],
+    linux_max_bytes: usize,
+    dir: u32,
+    size: usize,
+    arg: u64,
+) -> KernelResult<i64> {
+    require_dir(dir, IOC_READ)?;
+    if size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let len = size.min(linux_max_bytes);
+    let mut buffer = vec![0u8; len];
+    let copy = source.len().min(len);
+    buffer[..copy].copy_from_slice(&source[..copy]);
+    write_bytes(arg, &buffer)
+}
+
+/// Pack a neutral key/button bitmap into the Linux key bitmap, translating
+/// each advertised neutral code at the ABI boundary and truncating to
+/// `KEY_MAX` and the request size.
+fn copy_key_bitmap(source: &[u8], dir: u32, size: usize, arg: u64) -> KernelResult<i64> {
+    require_dir(dir, IOC_READ)?;
+    if size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let len = size.min(KEY_BITS_BYTES);
+    let mut buffer = vec![0u8; len];
+    for (byte_index, byte) in source.iter().enumerate() {
+        if *byte == 0 {
+            continue;
+        }
+        for bit in 0u16..8 {
+            if *byte & (1 << bit) == 0 {
+                continue;
+            }
+            let Some(neutral) = byte_index
+                .checked_mul(8)
+                .and_then(|base| base.checked_add(usize::from(bit)))
+                .and_then(|code| u16::try_from(code).ok())
+            else {
+                continue;
+            };
+            let linux = hid::neutral_key_to_linux(neutral);
+            if linux > KEY_MAX {
+                continue;
+            }
+            let index = usize::from(linux / 8);
+            if let Some(target) = buffer.get_mut(index) {
+                *target |= 1 << (linux % 8);
+            }
+        }
+    }
     write_bytes(arg, &buffer)
 }
 
@@ -283,13 +264,15 @@ fn zero_bitmap(dir: u32, size: usize, arg: u64) -> KernelResult<i64> {
     if size == 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let len = size.min(96);
+    let len = size.min(KEY_BITS_BYTES);
     let buffer = vec![0u8; len];
     write_bytes(arg, &buffer)
 }
 
-fn encode_id(ids: &crate::kernel_services::drivers::virtio_input::VirtioInputDevIds) -> [u8; 8] {
-    let mut out = [0u8; 8];
+fn encode_id(
+    ids: &crate::kernel_services::drivers::virtio_input::VirtioInputDevIds,
+) -> [u8; INPUT_ID_BYTES] {
+    let mut out = [0u8; INPUT_ID_BYTES];
     out[0..2].copy_from_slice(&ids.bustype.to_le_bytes());
     out[2..4].copy_from_slice(&ids.vendor.to_le_bytes());
     out[4..6].copy_from_slice(&ids.product.to_le_bytes());
@@ -297,17 +280,32 @@ fn encode_id(ids: &crate::kernel_services::drivers::virtio_input::VirtioInputDev
     out
 }
 
-fn info_string(source: &[u8], len: usize) -> Vec<u8> {
-    let copy = len.min(source.len());
-    source[..copy].to_vec()
+fn linux_bitmap_bytes(kind: EventType) -> usize {
+    match kind {
+        EventType::Syn => EVENT_BITS_BYTES,
+        EventType::Key | EventType::Button => KEY_BITS_BYTES,
+        EventType::Rel => REL_BITS_BYTES,
+        EventType::Abs => ABS_BITS_BYTES,
+        EventType::Msc => MSC_BITS_BYTES,
+        EventType::Sw => SW_BITS_BYTES,
+        EventType::Led => LED_BITS_BYTES,
+        EventType::Snd => SND_BITS_BYTES,
+        EventType::Ff => FF_BITS_BYTES,
+        _ => 0,
+    }
 }
 
-fn bitmap_for(info: &InputInfo, event_type: u16) -> Option<(&[u8], usize)> {
+fn bitmap_for(info: &InputDeviceInfo, event_type: u16) -> Option<(&[u8], usize)> {
     let kind = kind_from_event_type(event_type)?;
-    match kind {
-        EventType::Key | EventType::Button => info.bitmap_for_kind(EventType::Key),
-        other => info.bitmap_for_kind(other),
+    let bytes = match kind {
+        EventType::Key | EventType::Button => info.bitmap_for_kind(EventType::Key)?,
+        other => info.bitmap_for_kind(other)?,
+    };
+    let max_bytes = linux_bitmap_bytes(kind);
+    if max_bytes == 0 {
+        return None;
     }
+    Some((bytes, max_bytes))
 }
 
 /// Dispatch one evdev ioctl against a neutral input device.
@@ -336,7 +334,7 @@ pub(crate) fn dispatch_ioctl(
         }
         0x02 => {
             require_dir(dir, IOC_READ)?;
-            if size != 8 {
+            if size != INPUT_ID_BYTES {
                 return Err(KernelError::InvalidArgument);
             }
             let info = device.info()?;
@@ -359,7 +357,7 @@ pub(crate) fn dispatch_ioctl(
             let mut bytes = [0u8; 8];
             let source =
                 crate::kernel_services::user_mem::user_slice(arg, 8).ok_or(KernelError::Fault)?;
-            bytes.copy_from_slice(source);
+            bytes.copy_from_slice(source.as_slice());
             let delay = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let period = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
             if period == 0 {
@@ -401,7 +399,7 @@ pub(crate) fn dispatch_ioctl(
             let source = crate::kernel_services::user_mem::user_slice(arg, FF_EFFECT_BYTES)
                 .ok_or(KernelError::Fault)?;
             let mut bytes = [0u8; FF_EFFECT_BYTES];
-            bytes.copy_from_slice(source);
+            bytes.copy_from_slice(source.as_slice());
             let id = i16::from_le_bytes([bytes[2], bytes[3]]);
             let slot = if id < 0 {
                 device.force_feedback_upload(None, &bytes)?
@@ -436,38 +434,35 @@ pub(crate) fn dispatch_ioctl(
         }
         0x06 => {
             let info = device.info()?;
-            let source = info_string(&info.name, info.name_len);
-            copy_string(&source, dir, size, arg)
+            copy_string(info.name.as_bytes(), NAME_MAX_BYTES, dir, size, arg)
         }
         0x07 => {
             let info = device.info()?;
-            let source = info_string(&info.phys, info.phys_len);
-            copy_string(&source, dir, size, arg)
+            copy_string(info.phys.as_bytes(), PHYS_MAX_BYTES, dir, size, arg)
         }
         0x08 => {
             let info = device.info()?;
-            let source = info_string(&info.uniq, info.uniq_len);
-            copy_string(&source, dir, size, arg)
+            copy_string(info.uniq.as_bytes(), UNIQ_MAX_BYTES, dir, size, arg)
         }
         0x09 => {
             let info = device.info()?;
-            copy_bitmap(&info.prop_bits, info.prop_bits_len, dir, size, arg)
+            copy_linux_bitmap(info.prop_bits.as_bytes(), PROP_BITS_BYTES, dir, size, arg)
         }
         0x18 => {
             let source = device.key_state()?;
-            copy_bitmap(&source, source.len(), dir, size, arg)
+            copy_key_bitmap(source.as_bytes(), dir, size, arg)
         }
         0x19 => {
             let source = device.led_state()?;
-            copy_bitmap(&source, source.len(), dir, size, arg)
+            copy_linux_bitmap(source.as_bytes(), LED_BITS_BYTES, dir, size, arg)
         }
         0x1a => {
             let source = device.snd_state()?;
-            copy_bitmap(&source, source.len(), dir, size, arg)
+            copy_linux_bitmap(source.as_bytes(), SND_BITS_BYTES, dir, size, arg)
         }
         0x1b => {
             let source = device.sw_state()?;
-            copy_bitmap(&source, source.len(), dir, size, arg)
+            copy_linux_bitmap(source.as_bytes(), SW_BITS_BYTES, dir, size, arg)
         }
         0x20..=0x3f => {
             let event_type = u16::from(nr - 0x20);
@@ -477,10 +472,8 @@ pub(crate) fn dispatch_ioctl(
             }
             let info = device.info()?;
             match bitmap_for(&info, event_type) {
-                Some((bits, len)) => {
-                    let copy_len = len.min(bits.len());
-                    copy_bitmap(&bits[..copy_len], copy_len, dir, size, arg)
-                }
+                Some((bits, _)) if event_type == EV_KEY => copy_key_bitmap(bits, dir, size, arg),
+                Some((bits, max_bytes)) => copy_linux_bitmap(bits, max_bytes, dir, size, arg),
                 None => zero_bitmap(dir, size, arg),
             }
         }
@@ -504,13 +497,13 @@ pub(crate) fn dispatch_ioctl(
         0xc0..=0xff => {
             let axis = usize::from(nr - 0xc0);
             require_dir(dir, IOC_WRITE)?;
-            if size != INPUT_ABSINFO_BYTES || axis >= crate::kernel_services::input::ABS_CNT {
+            if size != INPUT_ABSINFO_BYTES || axis >= ABS_CNT {
                 return Err(KernelError::InvalidArgument);
             }
             let source = crate::kernel_services::user_mem::user_slice(arg, INPUT_ABSINFO_BYTES)
                 .ok_or(KernelError::Fault)?;
             let mut bytes = [0u8; INPUT_ABSINFO_BYTES];
-            bytes.copy_from_slice(source);
+            bytes.copy_from_slice(source.as_slice());
             let field = |index: usize| {
                 i32::from_le_bytes([
                     bytes[index * 4],

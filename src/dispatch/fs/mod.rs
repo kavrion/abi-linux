@@ -7,6 +7,7 @@
 //! - [`mutate`] implements entry, metadata, ownership and file-size changes;
 //! - [`io`] implements close/dup/getdents/fcntl/positional I/O.
 
+mod fd_seals;
 mod io;
 mod meta;
 pub(crate) mod mount;

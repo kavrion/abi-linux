@@ -31,11 +31,17 @@ fn install_sets_linux_identity_and_devpts_conventions() {
         .mount("devpts", MountFlags::empty())
         .expect("devpts mount");
     let ptmx = root.lookup("ptmx").expect("ptmx");
-    assert_eq!(ptmx.rdev(), (5u64 << 8) | 2);
+    assert_eq!(
+        ptmx.rdev(),
+        crate::kernel_services::fs::vfs::device_number(5, 2)
+    );
     assert_eq!(ptmx_device_numbers(), (5, 2));
 
     let slave = root.lookup("7").expect("slave 7");
-    assert_eq!(slave.rdev(), (136u64 << 8) | 7);
+    assert_eq!(
+        slave.rdev(),
+        crate::kernel_services::fs::vfs::device_number(136, 7)
+    );
     assert_eq!(slave_device_numbers(7), (136, 7));
     assert_eq!(
         slave.mode().get() & 0o170000,

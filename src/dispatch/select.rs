@@ -58,7 +58,7 @@ fn read_fd_set(ptr: u64, nfds: usize) -> Result<FdSet, Errno> {
     let Some(bytes) = user_slice(ptr, len) else {
         return Err(Errno::EFAULT);
     };
-    Ok(decode_fd_set(bytes, nfds))
+    Ok(decode_fd_set(bytes.as_slice(), nfds))
 }
 
 /// Write one `fd_set` through the running address space.
@@ -67,11 +67,11 @@ fn write_fd_set(ptr: u64, nfds: usize, set: &FdSet) -> Result<(), Errno> {
         return Ok(());
     }
     let len = set_bytes(nfds);
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Err(Errno::EFAULT);
     };
-    encode_fd_set(buffer, set, nfds);
-    Ok(())
+    encode_fd_set(buffer.as_mut_slice(), set, nfds);
+    buffer.commit().map_err(Errno::from)
 }
 
 /// Write one `fd_set` through an explicit address-space root.
@@ -80,11 +80,11 @@ fn write_fd_set_for(root: Frame, ptr: u64, nfds: usize, set: &FdSet) -> Result<(
         return Ok(());
     }
     let len = set_bytes(nfds);
-    let Some(buffer) = user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = user_slice_mut_for(root, ptr, len) else {
         return Err(Errno::EFAULT);
     };
-    encode_fd_set(buffer, set, nfds);
-    Ok(())
+    encode_fd_set(buffer.as_mut_slice(), set, nfds);
+    buffer.commit().map_err(Errno::from)
 }
 
 /// Completion hook: write the three output sets for a blocked select.

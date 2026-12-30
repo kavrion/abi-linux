@@ -1,8 +1,8 @@
 //! Host tests for ICMP ping/raw socket creation and `SO_PEERGROUPS`.
 
 use abi_linux::Errno;
-use abi_linux::structs::Ucred;
 use abi_linux::syscall::nr;
+use kavrion_abi::types::PeerCredentials;
 
 use crate::dispatch::dispatch;
 use crate::dispatch::net::sockopt_uapi::{
@@ -248,7 +248,7 @@ fn peergroups_reports_peer_groups_and_follows_linux_errors() {
     };
     let groups = [10u32, 20, 30_000];
     unix.set_peer_identity_for_test(
-        Ucred {
+        PeerCredentials {
             pid: 42,
             uid: 1000,
             gid: 1000,
@@ -300,5 +300,76 @@ fn peergroups_reports_peer_groups_and_follows_linux_errors() {
     fd_close(0, second).unwrap();
     fd_close(0, unconnected).unwrap();
     fd_close(0, udp).unwrap();
+    cleanup();
+}
+
+#[test]
+fn ping_group_range_hook_gates_dgram_and_raw_socket_creation() {
+    use crate::kernel_services::process::Credentials;
+    use crate::kernel_services::process::test_support::{self, TABLE_TEST_LOCK};
+    use kernel_core::task::TaskState;
+
+    let _vfs = crate::kernel_services::vfs::TEST_LOCK.lock();
+    let _table = TABLE_TEST_LOCK.lock();
+    let _range = super::ping_group_range::PING_GROUP_RANGE_TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    let _page = setup();
+    super::tests::set_test_slot(0);
+    test_support::clear();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::set_current(0);
+
+    let nonroot = |egid: u32, groups: &[u32], raw_cap: bool| {
+        let mut creds = Credentials::root();
+        creds.uid = 1000;
+        creds.euid = 1000;
+        creds.gid = egid;
+        creds.egid = egid;
+        creds.caps.effective = if raw_cap {
+            1u64 << abi_linux::caps::CAP_NET_RAW
+        } else {
+            0
+        };
+        creds.caps.permitted = creds.caps.effective;
+        creds.set_groups(groups).unwrap();
+        creds
+    };
+
+    super::ping_group_range::set_ping_group_range(2000, 3000).unwrap();
+    test_support::set_credentials(0, nonroot(1000, &[], false));
+    assert_eq!(socket(2, 2, 1), Errno::EACCES.as_i64());
+    assert_eq!(socket(2, 3, 1), Errno::EPERM.as_i64());
+
+    test_support::set_credentials(0, nonroot(2500, &[], false));
+    let fd = socket(2, 2, 1);
+    assert!(fd >= 0, "effective gid in range should allow dgram ping");
+    fd_close(0, fd as u64).unwrap();
+
+    test_support::set_credentials(0, nonroot(1000, &[2500], false));
+    let fd = socket(2, 2, 1);
+    assert!(
+        fd >= 0,
+        "supplementary gid in range should allow dgram ping"
+    );
+    fd_close(0, fd as u64).unwrap();
+    assert_eq!(socket(2, 3, 1), Errno::EPERM.as_i64());
+
+    test_support::set_credentials(0, nonroot(1000, &[], true));
+    let dgram = socket(2, 2, 1);
+    assert!(dgram >= 0, "CAP_NET_RAW should allow dgram ping");
+    fd_close(0, dgram as u64).unwrap();
+    let raw = socket(2, 3, 1);
+    assert!(raw >= 0, "CAP_NET_RAW should allow raw ICMP");
+    fd_close(0, raw as u64).unwrap();
+
+    super::ping_group_range::set_ping_group_range(1, 0).unwrap();
+    test_support::set_credentials(0, nonroot(0, &[], false));
+    assert_eq!(socket(2, 2, 1), Errno::EACCES.as_i64());
+    assert_eq!(socket(2, 3, 1), Errno::EPERM.as_i64());
+
+    super::ping_group_range::set_ping_group_range(0, super::ping_group_range::PING_GROUP_RANGE_MAX)
+        .unwrap();
+    test_support::clear();
+    super::tests::clear_test_slot();
     cleanup();
 }

@@ -11,7 +11,7 @@ use abi_linux::Errno;
 use abi_linux::ErrnoExt;
 
 use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
-use super::user::{read_user, user_cstr, user_slice, user_slice_mut, write_user};
+use super::user::{read_user, user_cstr, user_slice, user_slice_mut, validate_user_write};
 
 /// Maximum key type/description length accepted by `add_key` validation.
 const MAX_KEY_TYPE_LEN: usize = 64;
@@ -92,7 +92,7 @@ pub(super) fn sys_name_to_handle_at(
     if handle_ptr == 0 {
         return Errno::EFAULT.as_i64();
     }
-    if user_slice_mut(handle_ptr, FILE_HANDLE_HEADER).is_none() {
+    if !validate_user_write(handle_ptr, FILE_HANDLE_HEADER) {
         return Errno::EFAULT.as_i64();
     }
     let handle_bytes = match read_user::<u32>(handle_ptr) {
@@ -102,7 +102,7 @@ pub(super) fn sys_name_to_handle_at(
     if handle_bytes > MAX_HANDLE_SZ {
         return Errno::EINVAL.as_i64();
     }
-    if mount_id_ptr != 0 && user_slice_mut(mount_id_ptr, size_of::<i32>()).is_none() {
+    if mount_id_ptr != 0 && !validate_user_write(mount_id_ptr, size_of::<i32>()) {
         return Errno::EFAULT.as_i64();
     }
     let name = match user_cstr(name_ptr, MAX_PATH_LEN) {
@@ -174,7 +174,7 @@ pub(super) fn sys_rseq(ptr: u64, len: u64, flags: u64, _sig: u64) -> i64 {
         if len != 0 {
             return Errno::EINVAL.as_i64();
         }
-        if ptr != 0 && user_slice_mut(ptr, RSEQ_SIZE).is_none() {
+        if ptr != 0 && !validate_user_write(ptr, RSEQ_SIZE) {
             return Errno::EFAULT.as_i64();
         }
         return 0;
@@ -182,7 +182,7 @@ pub(super) fn sys_rseq(ptr: u64, len: u64, flags: u64, _sig: u64) -> i64 {
     if len != RSEQ_SIZE as u64 {
         return Errno::EINVAL.as_i64();
     }
-    if ptr == 0 || user_slice_mut(ptr, RSEQ_SIZE).is_none() {
+    if ptr == 0 || !validate_user_write(ptr, RSEQ_SIZE) {
         return Errno::EFAULT.as_i64();
     }
     Errno::EOPNOTSUPP.as_i64()
@@ -236,17 +236,26 @@ pub(super) fn sys_get_mempolicy(
     if maxnode > MAX_NODEMASK_BITS {
         return Errno::EINVAL.as_i64();
     }
-    if mode_ptr != 0 && write_user(mode_ptr, MPOL_DEFAULT) != 0 {
-        return Errno::EFAULT.as_i64();
+    if mode_ptr != 0 {
+        let Some(mut buffer) = user_slice_mut(mode_ptr, size_of::<i32>()) else {
+            return Errno::EFAULT.as_i64();
+        };
+        buffer.copy_from_slice(&MPOL_DEFAULT.to_le_bytes());
+        if buffer.commit().is_err() {
+            return Errno::EFAULT.as_i64();
+        }
     }
     if nodemask_ptr != 0 && maxnode != 0 {
         let bytes = usize::try_from(maxnode.div_ceil(8)).unwrap_or(usize::MAX);
-        let Some(mask) = user_slice_mut(nodemask_ptr, bytes) else {
+        let Some(mut mask) = user_slice_mut(nodemask_ptr, bytes) else {
             return Errno::EFAULT.as_i64();
         };
         mask.fill(0);
         if flags & MPOL_F_MEMS_ALLOWED != 0 {
             mask[0] = 1;
+        }
+        if let Err(error) = mask.commit() {
+            return Errno::from(error).as_i64();
         }
     }
     0

@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 use super::convert::*;
 use super::uapi::*;
 use crate::kernel_services::gfx_api::drm::{
-    ClipRect, DirtyFlags, DisplayMode, DumbBuffer as NeutralDumbBuffer, FormatModifier,
-    FramebufferDesc, FramebufferDesc2, KmsMode, ObjectType, PageFlip, PlaneRequest,
-    SequenceRequest, SetCrtcRequest, VblankKind, VblankRequest,
+    ClipRect, DisplayMode, DumbBuffer as NeutralDumbBuffer, FormatModifier, FramebufferDesc,
+    FramebufferDesc2, KmsMode, ObjectType, PageFlip, PlaneRequest, SequenceRequest, SetCrtcRequest,
+    VblankKind, VblankRequest,
 };
 use kernel_core::{KernelError, KernelResult};
 
@@ -102,7 +102,9 @@ pub fn set_crtc<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelRe
         MAX_CONNECTOR_IDS,
     )?;
     let mode = if request.mode_valid != 0 {
-        Some(KmsMode::from(mode_from_uapi(&request.mode)))
+        Some(KmsMode::from(
+            mode_from_uapi(&request.mode).ok_or(KernelError::InvalidArgument)?,
+        ))
     } else {
         None
     };
@@ -292,7 +294,7 @@ pub fn add_fb2<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelRes
         width: request.width,
         height: request.height,
         pixel_format: format,
-        flags: framebuffer_flags_from_uapi(request.flags),
+        flags: framebuffer_flags_from_uapi(request.flags).ok_or(KernelError::InvalidArgument)?,
         handles: request.handles,
         pitches: request.pitches,
         offsets: request.offsets,
@@ -313,7 +315,7 @@ pub fn get_fb2<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelRes
     request.width = fb.width;
     request.height = fb.height;
     request.pixel_format = format_to_uapi(fb.pixel_format);
-    request.flags = fb.flags.raw();
+    request.flags = framebuffer_flags_to_uapi(fb.flags).ok_or(KernelError::InvalidArgument)?;
     request.handles = fb.handles;
     request.pitches = fb.pitches;
     request.offsets = fb.offsets;
@@ -365,7 +367,7 @@ pub fn page_flip<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelR
     file.page_flip(PageFlip {
         crtc_id: request.crtc_id,
         fb_id: request.fb_id,
-        flags: page_flip_flags_from_uapi(request.flags),
+        flags: page_flip_flags_from_uapi(request.flags).ok_or(KernelError::InvalidArgument)?,
         user_data: request.user_data,
     })
     .map_err(kernel_error)?;
@@ -430,7 +432,8 @@ pub fn dirty_fb<U: UserCopy>(file: &DrmFile, arg: u64, user: &mut U) -> KernelRe
             });
         }
     }
-    file.dirty_fb(request.fb_id, DirtyFlags(request.flags), &clips)
+    let flags = dirty_flags_from_uapi(request.flags).ok_or(KernelError::InvalidArgument)?;
+    file.dirty_fb(request.fb_id, flags, &clips)
         .map_err(kernel_error)?;
     Ok(0)
 }

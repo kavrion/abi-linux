@@ -8,19 +8,47 @@ pub(crate) mod console;
 mod drm;
 mod input;
 pub(crate) mod klog;
+mod loop_device;
 
 /// Install the Linux DRM/input hooks once before the first device I/O.
 static DEVICE_HOOKS: AtomicBool = AtomicBool::new(false);
 
 fn ensure_device_hooks() {
     if !DEVICE_HOOKS.load(Ordering::Acquire) && !DEVICE_HOOKS.swap(true, Ordering::AcqRel) {
+        install_device_policy();
         input::install_hooks();
         drm::install_hooks();
     }
 }
 
+/// Linux DRM primary node name.
+const DRM_CARD_NAME: &str = "dri/card0";
+/// Linux DRM render node name.
+const DRM_RENDER_NAME: &str = "dri/renderD128";
+
+/// Install device numbering and lifecycle policy before devices are opened.
+///
+/// Boot composition should call this from
+/// `dispatch::install_kernel_hooks()` so node numbers, DRM master/auth
+/// lifecycle hooks and firmware paths exist before `drm::init()` and the
+/// first `/dev/input/eventN` or `/dev/dri/*` open.
+pub(crate) fn install_device_policy() {
+    input::install_device_policy();
+    crate::kernel_services::drm::set_node_config(Some(
+        crate::kernel_services::drm::DrmNodeConfig {
+            card_name: alloc::string::String::from(DRM_CARD_NAME),
+            render_name: alloc::string::String::from(DRM_RENDER_NAME),
+            card_major: drm::CARD_MAJOR,
+            card_minor: drm::CARD_MINOR,
+            render_minor: drm::RENDER_MINOR,
+        },
+    ));
+    drm::install_device_policy();
+    loop_device::install_device_policy();
+}
+
 use abi_linux::Errno;
-use abi_linux::flags::OpenFlags;
+use abi_linux::flags::{OpenFlags, status_flags_from_linux, status_flags_to_linux};
 use abi_linux::types::seek;
 use kernel_core::KernelError;
 
@@ -29,7 +57,9 @@ pub(crate) use crate::kernel_services::console_io::{
     ConsoleReadOutcome, console_has_input, console_read, console_try_read,
 };
 
-use super::user::{read_user, read_user_u64, user_slice, user_slice_mut, write_user};
+use super::user::{
+    read_user, read_user_u64, user_slice, user_slice_mut, validate_user_write, write_user,
+};
 use super::{
     F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
     IOVEC_SIZE, MAX_IOV_COUNT, SENDFILE_CHUNK, SENDFILE_MAX,
@@ -150,7 +180,7 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
     // devtmpfs `console`/`tty` nodes open as plain File objects whose inode
@@ -161,8 +191,11 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
     if crate::kernel_services::fd::fd_console_readable(resource_slot, fd) {
-        return match console_read(buffer) {
-            Ok(read) => read as i64,
+        return match console_read(buffer.as_mut_slice()) {
+            Ok(read) => match buffer.commit() {
+                Ok(()) => read as i64,
+                Err(error) => error.as_errno().as_i64(),
+            },
             Err(KernelError::WouldBlock) => {
                 if crate::kernel_services::fd::fd_is_nonblock(resource_slot, fd) == Some(true) {
                     return Errno::EAGAIN.as_i64();
@@ -178,8 +211,11 @@ pub(super) fn sys_read(fd: u64, ptr: u64, len: u64) -> i64 {
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    match crate::kernel_services::vfs::read(fd, buffer) {
+    match crate::kernel_services::vfs::read(fd, buffer.as_mut_slice()) {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                return error.as_errno().as_i64();
+            }
             wake_pty_fd(fd);
             read as i64
         }
@@ -343,11 +379,16 @@ pub(super) fn sys_pread64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
             Err(error) => error.as_errno().as_i64(),
         };
     }
-    let Some(buffer) = user_slice_mut(ptr, count) else {
+    let Some(mut buffer) = user_slice_mut(ptr, count) else {
         return Errno::EFAULT.as_i64();
     };
-    match crate::kernel_services::fd::pread(fd, buffer, offset) {
-        Ok(read) => read as i64,
+    match crate::kernel_services::fd::pread(fd, buffer.as_mut_slice(), offset) {
+        Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                return error.as_errno().as_i64();
+            }
+            read as i64
+        }
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -368,7 +409,7 @@ pub(super) fn sys_write(fd: u64, ptr: u64, len: u64) -> i64 {
     let Some(bytes) = user_slice(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
-    match crate::kernel_services::vfs::write(fd, bytes) {
+    match crate::kernel_services::vfs::write(fd, bytes.as_slice()) {
         Ok(written) => {
             wake_pty_fd(fd);
             written as i64
@@ -421,7 +462,7 @@ pub(super) fn sys_pipe2(ptr: u64, flags: u64) -> i64 {
     if flags & !allowed != 0 {
         return Errno::EINVAL.as_i64();
     }
-    if user_slice_mut(ptr, 8).is_none() {
+    if !validate_user_write(ptr, 8) {
         return Errno::EFAULT.as_i64();
     }
     let nonblock = flags & u64::from(OpenFlags::NONBLOCK.bits()) != 0;
@@ -446,13 +487,18 @@ pub(super) fn sys_pipe2(ptr: u64, flags: u64) -> i64 {
             return Errno::EOVERFLOW.as_i64();
         }
     };
-    let Some(buffer) = user_slice_mut(ptr, 8) else {
+    let Some(mut buffer) = user_slice_mut(ptr, 8) else {
         let _ = crate::kernel_services::vfs::close(read_fd as u64);
         let _ = crate::kernel_services::vfs::close(write_fd as u64);
         return Errno::EFAULT.as_i64();
     };
     buffer[0..4].copy_from_slice(&read_fd.to_le_bytes());
     buffer[4..8].copy_from_slice(&write_fd.to_le_bytes());
+    if let Err(error) = buffer.commit() {
+        let _ = crate::kernel_services::vfs::close(read_fd as u64);
+        let _ = crate::kernel_services::vfs::close(write_fd as u64);
+        return error.as_errno().as_i64();
+    }
     0
 }
 
@@ -478,7 +524,7 @@ pub(super) fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64)
             return Errno::EFAULT.as_i64();
         };
         let mut raw = [0u8; 8];
-        raw.copy_from_slice(buffer);
+        raw.copy_from_slice(buffer.as_slice());
         let value = i64::from_le_bytes(raw);
         if value < 0 {
             return Errno::EINVAL.as_i64();
@@ -564,7 +610,14 @@ pub(super) fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64)
     }
     if offset.is_some() {
         match user_slice_mut(offset_ptr, size_of::<i64>()) {
-            Some(buffer) => buffer.copy_from_slice(&position.to_le_bytes()),
+            Some(mut buffer) => {
+                buffer.copy_from_slice(&position.to_le_bytes());
+                if let Err(error) = buffer.commit()
+                    && total == 0
+                {
+                    return error.as_errno().as_i64();
+                }
+            }
             None if total == 0 => return Errno::EFAULT.as_i64(),
             None => {}
         }
@@ -613,7 +666,7 @@ pub(super) fn validate_iovecs(array: u64, count: usize, writable: bool) -> Resul
         }
         let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
         let valid = if writable {
-            user_slice_mut(base, len).is_some()
+            validate_user_write(base, len)
         } else {
             user_slice(base, len).is_some()
         };
@@ -661,7 +714,7 @@ pub(super) fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         let Some(bytes) = user_slice(base, len) else {
             return Errno::EFAULT.as_i64();
         };
-        let written = match crate::kernel_services::vfs::write(fd, bytes) {
+        let written = match crate::kernel_services::vfs::write(fd, bytes.as_slice()) {
             Ok(written) => written,
             Err(error) => return error.as_errno().as_i64(),
         };
@@ -713,13 +766,16 @@ pub(super) fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         let Ok(len) = usize::try_from(len) else {
             return Errno::EINVAL.as_i64();
         };
-        let Some(buffer) = user_slice_mut(base, len) else {
+        let Some(mut buffer) = user_slice_mut(base, len) else {
             return Errno::EFAULT.as_i64();
         };
-        let read = match crate::kernel_services::vfs::read(fd, buffer) {
+        let read = match crate::kernel_services::vfs::read(fd, buffer.as_mut_slice()) {
             Ok(read) => read,
             Err(error) => return error.as_errno().as_i64(),
         };
+        if let Err(error) = buffer.commit() {
+            return error.as_errno().as_i64();
+        }
         total = match total.checked_add(read as u64) {
             Some(total) => total,
             None => return Errno::EOVERFLOW.as_i64(),
@@ -760,14 +816,15 @@ pub(super) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             Err(error) => error.as_errno().as_i64(),
         },
         F_GETFL => match crate::kernel_services::vfs::status_flags(fd) {
-            Ok(flags) => i64::from(flags),
+            Ok(flags) => i64::from(status_flags_to_linux(OpenFlags(flags))),
             Err(error) => error.as_errno().as_i64(),
         },
         F_SETFL => {
             let Ok(flags) = u32::try_from(arg) else {
                 return Errno::EINVAL.as_i64();
             };
-            match crate::kernel_services::vfs::set_status_flags(fd, flags) {
+            let flags = status_flags_from_linux(flags);
+            match crate::kernel_services::vfs::set_status_flags(fd, flags.bits()) {
                 Ok(()) => 0,
                 Err(error) => error.as_errno().as_i64(),
             }
@@ -914,6 +971,45 @@ fn posix_lock(fd: u64, cmd: u64, arg: u64) -> Result<(), Errno> {
     }
 }
 
+/// Linux block-device ioctl numbers handled by [`block_device_ioctl`].
+const BLKROSET: u32 = 0x125d;
+const BLKROGET: u32 = 0x125e;
+const BLKRRPART: u32 = 0x125f;
+const BLKGETSIZE: u32 = 0x1260;
+const BLKFLSBUF: u32 = 0x1261;
+const BLKSSZGET: u32 = 0x1268;
+const BLKGETSIZE64: u32 = 0x8008_1272;
+const BLKPBSZGET: u32 = 0x127b;
+
+fn block_device_ioctl(
+    device: &dyn crate::kernel_services::fs::block::BlockDevice,
+    size: u64,
+    request: u32,
+    arg: u64,
+) -> Result<(), Errno> {
+    match request {
+        BLKGETSIZE64 => {
+            crate::kernel_services::user_mem::write_user(arg, size).map_err(Errno::from)
+        }
+        BLKGETSIZE => {
+            let sectors = size / u64::from(crate::kernel_services::fs::block::BLOCK_SIZE);
+            crate::kernel_services::user_mem::write_user(arg, sectors).map_err(Errno::from)
+        }
+        BLKSSZGET | BLKPBSZGET => {
+            crate::kernel_services::user_mem::write_user(arg, device.block_size())
+                .map_err(Errno::from)
+        }
+        BLKROGET => {
+            let read_only = i32::from(!device.is_writable());
+            crate::kernel_services::user_mem::write_user(arg, read_only).map_err(Errno::from)
+        }
+        BLKROSET => Ok(()),
+        BLKFLSBUF => device.flush().map_err(Errno::from),
+        BLKRRPART => device.reread_partitions().map_err(Errno::from),
+        _ => device.ioctl(request, arg).map(|_| ()).map_err(Errno::from),
+    }
+}
+
 /// `ioctl(fd, request, arg)` for PTYs, the console and `/dev/tty`.
 ///
 /// PTY descriptors keep their own terminal state and implement the pty master
@@ -1006,8 +1102,13 @@ pub(super) fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
     }
-    match crate::kernel_services::fd::fd_block_ioctl(slot, fd, request32, arg) {
-        Ok(Some(result)) => return result,
+    match crate::kernel_services::fd::fd_block_device(slot, fd) {
+        Ok(Some((device, size))) => {
+            return match block_device_ioctl(device.as_ref(), size, request32, arg) {
+                Ok(()) => 0,
+                Err(errno) => errno.as_i64(),
+            };
+        }
         Ok(None) => {}
         Err(error) => return error.as_errno().as_i64(),
     }
@@ -1073,6 +1174,7 @@ mod tests {
     use super::*;
 
     fn setup_console() {
+        crate::dispatch::install_kernel_hooks();
         crate::kernel_services::vfs::init().unwrap();
         crate::kernel_services::vfs::fd_init(0).unwrap();
         crate::kernel_services::console::reset_console_state();

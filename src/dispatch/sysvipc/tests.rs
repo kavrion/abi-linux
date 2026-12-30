@@ -106,8 +106,10 @@ fn message_queue_roundtrip_and_limits() {
     let payload = b"hello";
     let msgp = base;
     crate::kernel_services::user_mem::write_user::<i64>(msgp, 7).unwrap();
-    let body = crate::kernel_services::user_mem::user_slice_mut(msgp + 8, payload.len()).unwrap();
-    body.copy_from_slice(payload);
+    let mut body =
+        crate::kernel_services::user_mem::user_slice_mut(msgp + 8, payload.len()).unwrap();
+    body.as_mut_slice().copy_from_slice(payload);
+    body.commit().unwrap();
     assert_eq!(
         message::msgsnd(id, msgp, payload.len() as u64, 0, caller),
         Ok(0)
@@ -132,8 +134,9 @@ fn message_queue_roundtrip_and_limits() {
     let big = base + 0x200;
     let long = [b'x'; 16];
     crate::kernel_services::user_mem::write_user::<i64>(big, 1).unwrap();
-    let slice = crate::kernel_services::user_mem::user_slice_mut(big + 8, long.len()).unwrap();
-    slice.copy_from_slice(&long);
+    let mut slice = crate::kernel_services::user_mem::user_slice_mut(big + 8, long.len()).unwrap();
+    slice.as_mut_slice().copy_from_slice(&long);
+    slice.commit().unwrap();
     assert_eq!(
         message::msgsnd(id, big, long.len() as u64, 0, caller),
         Ok(0)
@@ -208,8 +211,9 @@ fn pending_completion_hooks_receive_messages_and_apply_semaphores() {
 
     let id = message::msgget(IPC_PRIVATE, IPC_CREAT | 0o600, caller).unwrap();
     crate::kernel_services::user_mem::write_user::<i64>(base, 5).unwrap();
-    let body = crate::kernel_services::user_mem::user_slice_mut(base + 8, 2).unwrap();
-    body.copy_from_slice(b"hi");
+    let mut body = crate::kernel_services::user_mem::user_slice_mut(base + 8, 2).unwrap();
+    body.as_mut_slice().copy_from_slice(b"hi");
+    body.commit().unwrap();
     message::msgsnd(id, base, 2, 0, caller).unwrap();
 
     crate::kernel_services::process::test_support::install(0, 42, TaskState::Blocked);

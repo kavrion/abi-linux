@@ -11,6 +11,102 @@ pub use kavrion_abi::mount::{
     STRICTATIME as MOUNT_ATTR_STRICTATIME,
 };
 
+use crate::Errno;
+
+const LINUX_MOUNT_ATTR_NON_ATIME: u32 = MOUNT_ATTR_RDONLY
+    | MOUNT_ATTR_NOSUID
+    | MOUNT_ATTR_NODEV
+    | MOUNT_ATTR_NOEXEC
+    | MOUNT_ATTR_NODIRATIME
+    | MOUNT_ATTR_IDMAP
+    | MOUNT_ATTR_NOSYMFOLLOW;
+
+const NEUTRAL_MOUNT_ATTR_NON_ATIME: u32 = kavrion_abi::mount::RDONLY
+    | kavrion_abi::mount::NOSUID
+    | kavrion_abi::mount::NODEV
+    | kavrion_abi::mount::NOEXEC
+    | kavrion_abi::mount::NODIRATIME
+    | kavrion_abi::mount::IDMAP
+    | kavrion_abi::mount::NOSYMFOLLOW;
+
+const MOUNT_ATTR_TRANSLATION: [(u32, u32); 7] = [
+    (MOUNT_ATTR_RDONLY, kavrion_abi::mount::RDONLY),
+    (MOUNT_ATTR_NOSUID, kavrion_abi::mount::NOSUID),
+    (MOUNT_ATTR_NODEV, kavrion_abi::mount::NODEV),
+    (MOUNT_ATTR_NOEXEC, kavrion_abi::mount::NOEXEC),
+    (MOUNT_ATTR_NODIRATIME, kavrion_abi::mount::NODIRATIME),
+    (MOUNT_ATTR_IDMAP, kavrion_abi::mount::IDMAP),
+    (MOUNT_ATTR_NOSYMFOLLOW, kavrion_abi::mount::NOSYMFOLLOW),
+];
+
+/// Translate a Linux `MOUNT_ATTR_*` mask into neutral KNA-1 mount attributes.
+///
+/// The translation preserves the full Linux `MOUNT_ATTR__ATIME` mask
+/// (`MOUNT_ATTR_ATIME = 0x70`): the neutral layer uses that mask to clear all
+/// atime bits and reset a mount to `RELATIME`. `MOUNT_ATTR_RELATIME` is zero
+/// in Linux, so it is selected by clearing the atime mask rather than by a
+/// set bit. Unknown bits and the reserved atime bit `0x40` alone are rejected
+/// with `EINVAL`; semantic set/clear validation remains the neutral VFS
+/// validator's responsibility.
+pub fn linux_mount_attrs_to_neutral(attrs: u32) -> Result<u32, Errno> {
+    if attrs & !(LINUX_MOUNT_ATTR_NON_ATIME | MOUNT_ATTR_ATIME) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut neutral = 0u32;
+    for &(linux_bit, neutral_bit) in &MOUNT_ATTR_TRANSLATION {
+        if attrs & linux_bit != 0 {
+            neutral |= neutral_bit;
+        }
+    }
+    let atime = attrs & MOUNT_ATTR_ATIME;
+    if atime == MOUNT_ATTR_ATIME {
+        neutral |= kavrion_abi::mount::ATIME_MASK;
+    } else {
+        if atime & !(MOUNT_ATTR_NOATIME | MOUNT_ATTR_STRICTATIME) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if atime & MOUNT_ATTR_NOATIME != 0 {
+            neutral |= kavrion_abi::mount::NOATIME;
+        }
+        if atime & MOUNT_ATTR_STRICTATIME != 0 {
+            neutral |= kavrion_abi::mount::STRICTATIME;
+        }
+    }
+    Ok(neutral)
+}
+
+/// Translate neutral KNA-1 mount attributes into a Linux `MOUNT_ATTR_*` mask.
+///
+/// Unknown neutral bits and the reserved atime bit `0x40` alone are rejected
+/// with `EINVAL`. `RELATIME` is zero on both sides; clearing
+/// `MOUNT_ATTR_ATIME` is how the Linux mount API selects `RELATIME`.
+pub fn neutral_mount_attrs_to_linux(attrs: u32) -> Result<u32, Errno> {
+    if attrs & !(NEUTRAL_MOUNT_ATTR_NON_ATIME | kavrion_abi::mount::ATIME_MASK) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut linux = 0u32;
+    for &(linux_bit, neutral_bit) in &MOUNT_ATTR_TRANSLATION {
+        if attrs & neutral_bit != 0 {
+            linux |= linux_bit;
+        }
+    }
+    let atime = attrs & kavrion_abi::mount::ATIME_MASK;
+    if atime == kavrion_abi::mount::ATIME_MASK {
+        linux |= MOUNT_ATTR_ATIME;
+    } else {
+        if atime & !(MOUNT_ATTR_NOATIME | MOUNT_ATTR_STRICTATIME) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if atime & MOUNT_ATTR_NOATIME != 0 {
+            linux |= MOUNT_ATTR_NOATIME;
+        }
+        if atime & MOUNT_ATTR_STRICTATIME != 0 {
+            linux |= MOUNT_ATTR_STRICTATIME;
+        }
+    }
+    Ok(linux)
+}
+
 /// `fsopen(2)` flag: set close-on-exec on the context descriptor.
 pub const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
 
@@ -98,5 +194,92 @@ mod tests {
         assert_eq!(MOUNT_ATTR_RDONLY, kavrion_abi::mount::RDONLY);
         assert_eq!(MOUNT_ATTR_ATIME, kavrion_abi::mount::ATIME_MASK);
         assert_eq!(MOUNT_ATTR_NOSYMFOLLOW, kavrion_abi::mount::NOSYMFOLLOW);
+    }
+
+    #[test]
+    fn all_linux_mount_attr_bits_translate_explicitly_and_roundtrip() {
+        assert_eq!(MOUNT_ATTR_RDONLY, 0x0000_0001);
+        assert_eq!(MOUNT_ATTR_NOSUID, 0x0000_0002);
+        assert_eq!(MOUNT_ATTR_NODEV, 0x0000_0004);
+        assert_eq!(MOUNT_ATTR_NOEXEC, 0x0000_0008);
+        assert_eq!(MOUNT_ATTR_NOATIME, 0x0000_0010);
+        assert_eq!(MOUNT_ATTR_STRICTATIME, 0x0000_0020);
+        assert_eq!(MOUNT_ATTR_ATIME, 0x0000_0070);
+        assert_eq!(MOUNT_ATTR_RELATIME, 0x0000_0000);
+        assert_eq!(MOUNT_ATTR_NODIRATIME, 0x0000_0080);
+        assert_eq!(MOUNT_ATTR_IDMAP, 0x0010_0000);
+        assert_eq!(MOUNT_ATTR_NOSYMFOLLOW, 0x0020_0000);
+
+        let simple = [
+            (MOUNT_ATTR_RDONLY, kavrion_abi::mount::RDONLY),
+            (MOUNT_ATTR_NOSUID, kavrion_abi::mount::NOSUID),
+            (MOUNT_ATTR_NODEV, kavrion_abi::mount::NODEV),
+            (MOUNT_ATTR_NOEXEC, kavrion_abi::mount::NOEXEC),
+            (MOUNT_ATTR_NOATIME, kavrion_abi::mount::NOATIME),
+            (MOUNT_ATTR_STRICTATIME, kavrion_abi::mount::STRICTATIME),
+            (MOUNT_ATTR_NODIRATIME, kavrion_abi::mount::NODIRATIME),
+            (MOUNT_ATTR_IDMAP, kavrion_abi::mount::IDMAP),
+            (MOUNT_ATTR_NOSYMFOLLOW, kavrion_abi::mount::NOSYMFOLLOW),
+        ];
+        for (linux, neutral) in simple {
+            assert_eq!(linux_mount_attrs_to_neutral(linux), Ok(neutral));
+            assert_eq!(neutral_mount_attrs_to_linux(neutral), Ok(linux));
+        }
+        // The atime mask clears all atime selectors; RELATIME is zero.
+        assert_eq!(
+            linux_mount_attrs_to_neutral(MOUNT_ATTR_ATIME),
+            Ok(kavrion_abi::mount::ATIME_MASK)
+        );
+        assert_eq!(
+            neutral_mount_attrs_to_linux(kavrion_abi::mount::ATIME_MASK),
+            Ok(MOUNT_ATTR_ATIME)
+        );
+        assert_eq!(linux_mount_attrs_to_neutral(MOUNT_ATTR_RELATIME), Ok(0));
+        assert_eq!(
+            neutral_mount_attrs_to_linux(kavrion_abi::mount::RELATIME),
+            Ok(0)
+        );
+        assert_eq!(
+            linux_mount_attrs_to_neutral(MOUNT_ATTR_NOATIME | MOUNT_ATTR_STRICTATIME),
+            Ok(kavrion_abi::mount::NOATIME | kavrion_abi::mount::STRICTATIME)
+        );
+
+        let combined = MOUNT_ATTR_RDONLY
+            | MOUNT_ATTR_NOSUID
+            | MOUNT_ATTR_NODEV
+            | MOUNT_ATTR_NOEXEC
+            | MOUNT_ATTR_NOATIME
+            | MOUNT_ATTR_NODIRATIME
+            | MOUNT_ATTR_NOSYMFOLLOW;
+        let neutral = linux_mount_attrs_to_neutral(combined).expect("known attributes");
+        assert_eq!(neutral_mount_attrs_to_linux(neutral), Ok(combined));
+        let all = MOUNT_ATTR_RDONLY
+            | MOUNT_ATTR_NOSUID
+            | MOUNT_ATTR_NODEV
+            | MOUNT_ATTR_NOEXEC
+            | MOUNT_ATTR_ATIME
+            | MOUNT_ATTR_NODIRATIME
+            | MOUNT_ATTR_IDMAP
+            | MOUNT_ATTR_NOSYMFOLLOW;
+        let neutral_all = linux_mount_attrs_to_neutral(all).expect("all attributes");
+        assert_eq!(neutral_mount_attrs_to_linux(neutral_all), Ok(all));
+    }
+
+    #[test]
+    fn mount_attr_translation_rejects_unknown_and_reserved_atime_bits() {
+        for unknown in [0x40u32, 0x100, 0x1000, 0x8000_0000] {
+            assert_eq!(linux_mount_attrs_to_neutral(unknown), Err(Errno::EINVAL));
+        }
+        assert_eq!(
+            linux_mount_attrs_to_neutral(MOUNT_ATTR_RDONLY | 0x40),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            neutral_mount_attrs_to_linux(kavrion_abi::mount::RDONLY | 0x40),
+            Err(Errno::EINVAL)
+        );
+        for unknown in [0x40u32, 0x100, 0x1000, 0x8000_0000] {
+            assert_eq!(neutral_mount_attrs_to_linux(unknown), Err(Errno::EINVAL));
+        }
     }
 }

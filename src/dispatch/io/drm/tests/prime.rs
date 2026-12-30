@@ -10,11 +10,13 @@ use crate::kernel_services::drm::backend::DrmBackend;
 use crate::kernel_services::drm::file::DrmFile;
 
 use super::super::dispatch_with;
+use super::super::install_hooks;
 use super::support::*;
 
 const PAGE: u64 = kernel_core::mem::PAGE_SIZE as u64;
 
 fn setup() -> Arc<DrmBackend> {
+    install_hooks();
     crate::kernel_services::vfs::init().unwrap();
     crate::kernel_services::fd::fd_init(0).unwrap();
     Arc::new(DrmBackend::new())

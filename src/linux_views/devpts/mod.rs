@@ -261,7 +261,7 @@ pub fn install() {
         ptmx_major: uapi::PTMX_MAJOR,
         ptmx_minor: uapi::PTMX_MINOR,
         slave_major: uapi::DEVPTS_MAJOR,
-        encode_rdev: uapi::encode_dev,
+        encode_rdev: crate::kernel_services::fs::vfs::device_number,
     });
 }
 

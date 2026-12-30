@@ -41,8 +41,10 @@ fn modeset_blob_getcrtc_page_flip_and_events() {
     let first = user.read_struct::<DrmModeGetBlob>(0);
     assert_eq!(
         first.length as usize,
-        super::super::convert::encode_mode_info(&super::super::convert::mode_from_uapi(&mode))
-            .len()
+        super::super::convert::encode_mode_info(
+            &super::super::convert::mode_from_uapi(&mode).unwrap(),
+        )
+        .len()
     );
     let data_ptr = user.ptr(512);
     user.write_struct(
@@ -60,7 +62,7 @@ fn modeset_blob_getcrtc_page_flip_and_events() {
     let raw = user.read_bytes(512, first.length as usize);
     assert_eq!(
         super::super::convert::decode_mode_info(&raw),
-        Some(super::super::convert::mode_from_uapi(&mode))
+        Some(super::super::convert::mode_from_uapi(&mode).unwrap())
     );
     user.write_struct(
         0,
@@ -218,6 +220,20 @@ fn modeset_blob_getcrtc_page_flip_and_events() {
         DrmModeCrtcPageFlip {
             crtc_id: MOCK_CRTC_ID,
             fb_id: fb,
+            flags: 0x40,
+            reserved: 0,
+            user_data: 0,
+        },
+    );
+    assert_eq!(
+        dispatch_with(&file, DRM_IOCTL_MODE_PAGE_FLIP, arg, &mut user),
+        Err(KernelError::InvalidArgument)
+    );
+    user.write_struct(
+        0,
+        DrmModeCrtcPageFlip {
+            crtc_id: MOCK_CRTC_ID,
+            fb_id: fb,
             flags: 0,
             reserved: 1,
             user_data: 0,
@@ -280,6 +296,40 @@ fn modeset_blob_getcrtc_page_flip_and_events() {
     assert_eq!(
         dispatch_with(&file, DRM_IOCTL_MODE_DIRTYFB, arg, &mut user),
         Ok(0)
+    );
+    for flags in [
+        DRM_MODE_FB_DIRTY_ANNOTATE_COPY,
+        DRM_MODE_FB_DIRTY_ANNOTATE_FILL,
+        DRM_MODE_FB_DIRTY_FLAGS,
+    ] {
+        user.write_struct(
+            0,
+            DrmModeFbDirtyCmd {
+                fb_id: fb,
+                flags,
+                color: 0,
+                num_clips: 0,
+                clips_ptr: 0,
+            },
+        );
+        assert_eq!(
+            dispatch_with(&file, DRM_IOCTL_MODE_DIRTYFB, arg, &mut user),
+            Ok(0)
+        );
+    }
+    user.write_struct(
+        0,
+        DrmModeFbDirtyCmd {
+            fb_id: fb,
+            flags: 0x04,
+            color: 0,
+            num_clips: 0,
+            clips_ptr: 0,
+        },
+    );
+    assert_eq!(
+        dispatch_with(&file, DRM_IOCTL_MODE_DIRTYFB, arg, &mut user),
+        Err(KernelError::InvalidArgument)
     );
     user.write_struct(
         0,

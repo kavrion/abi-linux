@@ -10,7 +10,7 @@ use crate::structs::{Itimerspec, SigEvent};
 use abi_linux::signal::{SIGALRM, SIGRTMAX, sigev};
 use abi_linux::{Errno, ErrnoExt};
 
-use crate::dispatch::user::{read_user, user_slice_mut, write_user};
+use crate::dispatch::user::{read_user, validate_user_write};
 use crate::kernel_services::signals::{TimerCreateRequest, TimerNotification};
 use crate::kernel_services::timer;
 
@@ -70,7 +70,7 @@ pub(in crate::dispatch) fn sys_timer_create(clockid: u64, sev: u64, timerid: u64
     if timer::clock_kind(clockid as i32).is_none() {
         return Errno::EINVAL.as_i64();
     }
-    if user_slice_mut(timerid, size_of::<i32>()).is_none() {
+    if !validate_user_write(timerid, size_of::<i32>()) {
         return Errno::EFAULT.as_i64();
     }
     let request = TimerCreateRequest {
@@ -82,7 +82,7 @@ pub(in crate::dispatch) fn sys_timer_create(clockid: u64, sev: u64, timerid: u64
         Ok(id) => id,
         Err(error) => return error.as_errno().as_i64(),
     };
-    let result = write_user(timerid, id);
+    let result = super::write_user_bytes(timerid, &id.to_le_bytes());
     if result != 0 {
         let _ = timer::delete_timer(id);
         return result;
@@ -122,7 +122,7 @@ pub(in crate::dispatch) fn sys_timer_settime(
         Ok(nanos) => nanos,
         Err(errno) => return errno.as_i64(),
     };
-    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerspec>()).is_none() {
+    if old_ptr != 0 && !validate_user_write(old_ptr, size_of::<Itimerspec>()) {
         return Errno::EFAULT.as_i64();
     }
     let update = match timer::set_timer_time(id, flags & TIMER_ABSTIME != 0, value_ns, interval_ns)
@@ -131,12 +131,12 @@ pub(in crate::dispatch) fn sys_timer_settime(
         Err(error) => return error.as_errno().as_i64(),
     };
     if old_ptr != 0 {
-        return write_user(
+        return super::write_user_bytes(
             old_ptr,
-            Itimerspec {
+            &super::itimerspec_bytes(Itimerspec {
                 it_interval: nanos_to_timespec(update.old_interval_ns),
                 it_value: nanos_to_timespec(update.old_value_ns),
-            },
+            }),
         );
     }
     0
@@ -152,12 +152,12 @@ pub(in crate::dispatch) fn sys_timer_gettime(timerid: u64, curr_ptr: u64) -> i64
         Ok(time) => time,
         Err(error) => return error.as_errno().as_i64(),
     };
-    write_user(
+    super::write_user_bytes(
         curr_ptr,
-        Itimerspec {
+        &super::itimerspec_bytes(Itimerspec {
             it_interval: nanos_to_timespec(interval_ns),
             it_value: nanos_to_timespec(value_ns),
-        },
+        }),
     )
 }
 

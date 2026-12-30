@@ -25,7 +25,10 @@ use crate::kernel_services::fd::{
 use crate::kernel_services::poll_support::{PollRequest, Readiness, poll_request};
 
 use super::tick_deadline_for;
-use super::user::{read_user, read_user_u64, user_slice_for, user_slice_mut, user_slice_mut_for};
+use super::user::{
+    read_user, read_user_u64, user_slice_for, user_slice_mut, user_slice_mut_for,
+    validate_user_write,
+};
 
 /// Linux `poll` descriptor limit enforced by this personality.
 pub(super) const MAX_POLL_FDS: u64 = 1024;
@@ -328,10 +331,12 @@ pub(super) fn poll_scan(slot: usize, fds_ptr: u64, nfds: usize) -> KernelResult<
     let len = nfds
         .checked_mul(POLLFD_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = user_slice_mut(fds_ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(fds_ptr, len) else {
         return Err(KernelError::Fault);
     };
-    scan_poll_buffer(slot, buffer)
+    let ready = scan_poll_buffer(slot, buffer.as_mut_slice())?;
+    buffer.commit()?;
+    Ok(ready)
 }
 
 /// Completion hook: scan a poll array in the target address-space root.
@@ -343,10 +348,12 @@ fn poll_scan_for_root(root: Frame, slot: usize, fds_ptr: u64, nfds: usize) -> Ke
     let len = nfds
         .checked_mul(POLLFD_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = user_slice_mut_for(root, fds_ptr, len) else {
+    let Some(mut buffer) = user_slice_mut_for(root, fds_ptr, len) else {
         return Err(KernelError::Fault);
     };
-    scan_poll_buffer(slot, buffer)
+    let ready = scan_poll_buffer(slot, buffer.as_mut_slice())?;
+    buffer.commit()?;
+    Ok(ready)
 }
 
 /// Completion hook: earliest timerfd deadline in a blocked poll array.
@@ -399,10 +406,12 @@ fn write_epoll_events(
     let len = maxevents
         .checked_mul(EPOLL_EVENT_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = user_slice_mut(events_ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(events_ptr, len) else {
         return Err(KernelError::Fault);
     };
-    Ok(write_epoll_events_buffer(buffer, events))
+    let count = write_epoll_events_buffer(buffer.as_mut_slice(), events);
+    buffer.commit()?;
+    Ok(count)
 }
 
 /// Completion hook: serialize epoll events in the target root.
@@ -418,10 +427,12 @@ fn write_epoll_events_for_root(
     let len = maxevents
         .checked_mul(EPOLL_EVENT_SIZE)
         .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = user_slice_mut_for(root, events_ptr, len) else {
+    let Some(mut buffer) = user_slice_mut_for(root, events_ptr, len) else {
         return Err(KernelError::Fault);
     };
-    Ok(write_epoll_events_buffer(buffer, events))
+    let count = write_epoll_events_buffer(buffer.as_mut_slice(), events);
+    buffer.commit()?;
+    Ok(count)
 }
 
 /// Shared body of `poll` and `ppoll`.
@@ -543,7 +554,7 @@ fn epoll_wait_common(
         Some(len) => len,
         None => return Errno::EINVAL.as_i64(),
     };
-    if user_slice_mut(events_ptr, len).is_none() {
+    if !validate_user_write(events_ptr, len) {
         return Errno::EFAULT.as_i64();
     }
     let slot = active_slot();
@@ -728,16 +739,20 @@ mod tests {
         let mut record = [0u8; POLLFD_SIZE];
         record[0..4].copy_from_slice(&(read_fd as i32).to_le_bytes());
         record[4..6].copy_from_slice(&POLLIN.to_le_bytes());
-        let buffer = crate::kernel_services::user_mem::user_slice_mut(base, POLLFD_SIZE).unwrap();
+        let mut buffer =
+            crate::kernel_services::user_mem::user_slice_mut(base, POLLFD_SIZE).unwrap();
         buffer.copy_from_slice(&record);
+        buffer.commit().unwrap();
 
         assert_eq!(poll_scan(0, base, 1).unwrap(), 1);
         let bytes = crate::kernel_services::user_mem::user_slice(base, POLLFD_SIZE).unwrap();
         assert_eq!(i16::from_le_bytes([bytes[6], bytes[7]]), POLLIN);
 
-        let buffer = crate::kernel_services::user_mem::user_slice_mut(base, POLLFD_SIZE).unwrap();
+        let mut buffer =
+            crate::kernel_services::user_mem::user_slice_mut(base, POLLFD_SIZE).unwrap();
         buffer[6] = 0;
         buffer[7] = 0;
+        buffer.commit().unwrap();
         assert_eq!(poll_scan_for_root(Frame::default(), 0, base, 1).unwrap(), 1);
         let bytes = crate::kernel_services::user_mem::user_slice(base, POLLFD_SIZE).unwrap();
         assert_eq!(i16::from_le_bytes([bytes[6], bytes[7]]), POLLIN);

@@ -41,6 +41,9 @@ pub(crate) fn enforce(
     a5: u64,
     a6: u64,
 ) -> Option<i64> {
+    if !SeccompResult::filters_active() {
+        return None;
+    }
     let result = seccomp::evaluate_syscall(
         number as i32,
         [a1, a2, a3, a4, a5, a6],
@@ -179,5 +182,60 @@ pub(super) fn sys_seccomp(operation: u64, flags: u64, args_ptr: u64) -> i64 {
             Errno::EOPNOTSUPP.as_i64()
         }
         _ => Errno::EINVAL.as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::kernel_services::process::test_support;
+    use crate::seccomp::{SockFilter, install_filter, reset_all, verify_filter};
+    use kernel_core::task::TaskState;
+
+    #[test]
+    fn enforce_returns_immediately_without_active_filters() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        test_support::clear();
+        reset_all();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::set_current(0);
+
+        assert!(!SeccompResult::filters_active());
+        assert_eq!(enforce(39, 0, 0, 0, 0, 0, 0), None);
+
+        let filter = alloc::vec![
+            SockFilter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            SockFilter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: 39,
+            },
+            SockFilter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | 13,
+            },
+            SockFilter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        assert_eq!(verify_filter(&filter), Ok(()));
+        install_filter(filter, false).unwrap();
+        assert!(SeccompResult::filters_active());
+        assert_eq!(enforce(39, 0, 0, 0, 0, 0, 0), Some(-13));
+        assert_eq!(enforce(1, 0, 0, 0, 0, 0, 0), None);
+
+        reset_all();
+        test_support::clear();
     }
 }

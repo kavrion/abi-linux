@@ -36,7 +36,7 @@ impl RouteProvider for MutableProvider {
         self.snapshot.lock().clone()
     }
 
-    fn set_link_flags(&self, ifindex: u32, flags: u32) -> KernelResult<()> {
+    fn set_link_flags(&self, ifindex: u32, flags: LinkFlags) -> KernelResult<()> {
         let mut snapshot = self.snapshot.lock();
         let Some(link) = snapshot.link_mut(ifindex) else {
             return Err(KernelError::DeviceNotFound);
@@ -183,7 +183,7 @@ fn readonly_provider_accepts_loopback_flags_with_overlay() {
     let messages = send_and_drain(&socket, &bytes);
     assert_eq!(messages.len(), 1);
     assert_ack(&messages[0], 85, 1);
-    assert_eq!(route_snapshot().link(1).unwrap().flags, IFF_LOOPBACK);
+    assert_eq!(route_snapshot().link(1).unwrap().flags, LinkFlags::LOOPBACK);
 
     let up = IfInfoMsg {
         index: 1,
@@ -202,8 +202,9 @@ fn readonly_provider_accepts_loopback_flags_with_overlay() {
     let messages = send_and_drain(&socket, &bytes);
     assert_eq!(messages.len(), 1);
     assert_ack(&messages[0], 86, 1);
-    assert_eq!(route_snapshot().link(1).unwrap().flags, LOOPBACK_FLAGS);
-    assert_eq!(provider.snapshot().link(1).unwrap().flags, LOOPBACK_FLAGS);
+    let loopback_flags = LinkFlags::UP | LinkFlags::LOOPBACK | LinkFlags::RUNNING;
+    assert_eq!(route_snapshot().link(1).unwrap().flags, loopback_flags);
+    assert_eq!(provider.snapshot().link(1).unwrap().flags, loopback_flags);
 
     let mut new_addr = ifaddr(AF_INET, 32, RT_SCOPE_HOST, 1);
     push_test_attr(&mut new_addr, IFA_LOCAL, &[127, 0, 0, 9]);
@@ -236,7 +237,7 @@ fn mutable_provider_receives_link_and_address_changes() {
         routes: alloc::vec::Vec::new(),
         neighbors: alloc::vec::Vec::new(),
     };
-    initial.links[0].flags = 0;
+    initial.links[0].flags = LinkFlags::EMPTY;
     let provider = Arc::new(MutableProvider {
         snapshot: SpinLock::new(initial),
     });
@@ -261,7 +262,7 @@ fn mutable_provider_receives_link_and_address_changes() {
     let messages = send_and_drain(&socket, &bytes);
     assert_eq!(messages.len(), 1);
     assert_ack(&messages[0], 91, 2);
-    assert_eq!(provider.snapshot().links[0].flags, IFF_UP);
+    assert_eq!(provider.snapshot().links[0].flags, LinkFlags::UP);
 
     let mut new_addr = ifaddr(AF_INET6, 64, RT_SCOPE_LINK, 2);
     let mut v6 = [0u8; 16];

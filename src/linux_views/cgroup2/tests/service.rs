@@ -23,6 +23,7 @@ fn mount_cgroup2_exposes_controllers_and_creates_slices() {
     setup();
     let _ = umount("/sys/fs/cgroup");
     let _ = umount("/sys");
+    let _ = mkdir("/sys", Mode::new(0o555));
     let _ = mkdir("/sys/fs", Mode::new(0o755));
     let _ = mkdir("/sys/fs/cgroup", Mode::new(0o755));
     mount("/sys", "sysfs", "sysfs", 0).unwrap();

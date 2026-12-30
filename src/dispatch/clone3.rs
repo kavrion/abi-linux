@@ -39,7 +39,7 @@ use abi_linux::Errno;
 use abi_linux::flags::OpenFlags;
 
 use super::process::sys_clone;
-use super::user::{user_slice, user_slice_mut, write_user};
+use super::user::{user_slice, validate_user_write, write_user};
 
 /// Size of the current `struct clone_args` as modeled by the ABI crate.
 const CLONE_ARGS_SIZE: usize = size_of::<CloneArgs>();
@@ -92,7 +92,7 @@ pub(super) fn sys_clone3(args_ptr: u64, size: u64) -> i64 {
     if let Err(errno) = validate_args(&args) {
         return errno.as_i64();
     }
-    if args.flags & CLONE_PIDFD != 0 && user_slice_mut(args.pidfd, size_of::<i32>()).is_none() {
+    if args.flags & CLONE_PIDFD != 0 && !validate_user_write(args.pidfd, size_of::<i32>()) {
         return Errno::EFAULT.as_i64();
     }
     let result = match clone3_inner(&args, sys_clone) {
@@ -125,7 +125,7 @@ pub(super) fn sys_clone3(args_ptr: u64, size: u64) -> i64 {
 fn read_clone_args(args_ptr: u64, size: u64) -> Result<CloneArgs, Errno> {
     let size = clone_args_size(size)?;
     let bytes = user_slice(args_ptr, size).ok_or(Errno::EFAULT)?;
-    Ok(decode_clone_args(bytes))
+    Ok(decode_clone_args(bytes.as_slice()))
 }
 
 /// Accept the three Linux clone_args sizes (and the gaps between them).

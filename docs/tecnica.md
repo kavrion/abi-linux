@@ -1,6 +1,6 @@
 # abi-linux — documentación técnica
 
-**Versión:** 0.2 · **Fase:** 2/3 del refactor ABI · **Tests de host:** 773 default (50 contrato + 723 adaptador) y 50 standalone
+**Versión:** 0.2 · **Fase:** 2/3 del refactor ABI · **Tests de host:** 811 default (50 contrato + 761 adaptador) y 50 standalone
 
 ## 1. Propósito
 
@@ -22,10 +22,13 @@ de ella.
   userland, `default-features = false`).
 - La feature `kernel-adapter` (default del crate para tests/kernel) activa
   `kernel-core` y `kernel-services` (con `pub use kernel_services`) y compila
-  `dispatch/` (más de 130 archivos `.rs`), `signal_frame.rs`, `security_uapi/`,
+  `dispatch/` (136 archivos `.rs`), `signal_frame.rs`, `security_uapi/`,
   `linux_views/` y `seccomp/engine.rs`. La feature `user-runtime` (default)
   activa `user_runtime/`. `seccomp::abi` compila siempre en el contrato;
-  `kernel-services` no depende de `abi-linux`/`abi-native`.
+  `kernel-services` no depende de `abi-linux`/`abi-native` y, tras el corte de
+  extracción/neutralización de 2026-12-29, expone hooks/APIs neutrales en lugar
+  de uAPI/tablas Linux. `kernel-core` usa `WriteExecutePolicy::Strict` por
+  defecto y `AllowUser` solo lo instala `src/linux_entry.rs`.
 - `abi-native` no depende de este crate. `repos/kernel` declara `abi-linux` como
   dependencia opcional: su default (`abi-native`) es native-only y no enlaza
   `abi-linux`; la feature `abi-linux` la activa para el perfil Arch-compat
@@ -189,14 +192,17 @@ de ella.
     tablas duplicadas de consola, timers reales/POSIX, calibración de tick,
     scan poll/epoll, select, SysV IPC, límites, prctl y prioridades. Se añadió
     `install_kernel_hooks()` (llamado desde `repos/kernel/src/init.rs` en el perfil
-    compat), que instala `encode_linux_result`, hooks de política seccomp
-    (`crate::seccomp::reset`/`inherit`), los hooks de ejecución
+    compat), que instala `encode_linux_result`, hooks de red y
+    `pending_address_writer`, `io::install_device_policy()`, hooks de política
+    seccomp (`crate::seccomp::reset`/`inherit`), los hooks de ejecución
     (`dispatch/process/exec/`: script `#!`, `ImageFormat` ELF64 con
-    `PT_INTERP`/prefijo y `AuxvProfile` con `AT_*`/HWCAP/CLKTCK),
-    `waitid_writer`, `wait_status_writer`, `signal_wait_writer`, codecs de
-    signalfd e inotify, hooks de `poll_support` (escaneo `pollfd`, deadline de
-    timerfd y escritura `epoll_event`), hook de escritura `fd_set` de `select`,
-    hooks de mensaje/semáforo de `sysvipc` y hooks de
+    `PT_INTERP`/prefijo, `AuxvProfile` con `AT_*`/HWCAP/CLKTCK, política W+X de
+    mapeo anónimo privado y umask `0o022`), hooks de montaje/prioridad CFS
+    (instalados desde `process/exec/mod.rs`), `waitid_writer`,
+    `wait_status_writer`, `signal_wait_writer`, codecs de signalfd e inotify,
+    hooks de `poll_support` (escaneo `pollfd`, deadline de timerfd y escritura
+    `epoll_event`), hook de escritura `fd_set` de `select`, hooks de
+    mensaje/semáforo de `sysvipc` y hooks de
     `signal_frame::install_signal_frame_hooks()`. `dispatch/io/console.rs`
     concentra `termios`/`termios2`/`winsize` y los ioctls de consola/PTY sobre
     el modelo neutral `console::{TerminalConfig, WindowSize, FlushQueue}`;
@@ -208,17 +214,65 @@ de ella.
     `translate_sa_flags_to_linux`), reconstruye el `sigaction` Linux en
     `oldact` y usa booleanos en `signalfd4` y timers POSIX neutrales;
     `dispatch/process.rs` serializa `siginfo_t` de 128 bytes de `waitid` y el
-    wait status de `wait4`; `dispatch/inotify.rs` traduce `IN_*` ↔
-    `NotifyMask` y serializa `struct inotify_event`; `dispatch/time.rs` traduce
-    `abi_linux::time::tfd::*`; `dispatch/net.rs` convierte
-    `NetSocket::take_error()` a errno positivo en `SO_ERROR`.
-14. **Frame de señal y tests de layout.** `src/signal_frame.rs` (con
+    wait status de `wait4` con las máscaras POSIX (`& 0xff`/`& 0x7f`) en este
+    adaptador; `dispatch/inotify.rs` traduce `IN_*` ↔ `NotifyMask` y serializa
+    `struct inotify_event`; `dispatch/time.rs` traduce `abi_linux::time::tfd::*`;
+    `dispatch/net.rs` convierte `NetSocket::take_error()` a errno positivo en
+    `SO_ERROR` y completa direcciones pendientes con
+    `pending_address_writer`.
+14. **Neutralización y propiedad Linux (corte 2026-12-29).**
+    - **Core/exec:** `kernel-core` usa `WriteExecutePolicy::Strict` por defecto
+      y `AllowUser` solo lo instala `linux_entry.rs`. La política W+X de VMA de
+      exec pasa por `set_exec_map_policy`/`clear_exec_map_policy` y se instala
+      desde `dispatch/process/exec/mod.rs` (anónimo privado); el umask neutral
+      por defecto es 0 y el perfil Linux instala `0o022`.
+    - **Scheduler/proceso:** `dispatch/process/priority.rs` posee la tabla CFS y
+      el mapeo `nice`; `kernel-services` solo conserva niveles/pesos neutrales y
+      `set_priority_weight_hook`. `dispatch/cred.rs` implementa
+      `CredentialTransitions` y los fixups de capabilities; `dispatch/process.rs`
+      aplica las máscaras de wait status; `dispatch/misc.rs` define `EFD_*` y
+      `EventfdFlags`; `dispatch/namespace.rs` mapea `nstype` Linux a
+      `NamespaceKind`; `dispatch/io.rs` resuelve los ioctls `BLK*` sobre
+      `fd_block_device`; `dispatch/process/exec/linux_elf.rs` posee el parseo
+      ELF64 y la validación de `PT_INTERP`/W^X (el wrapper de producción
+      `dynamic::plan_main(&Elf64Header)` desapareció; queda `plan_main_image`
+      neutral).
+    - **FS/VFS:** `dispatch/fs/fd_seals.rs` traduce `F_SEAL_*` a
+      `SealSet`/`SealCodec`; `dispatch/fs/mount.rs` instala el layout raíz Linux
+      (dirs `/proc`/`/sys/fs/cgroup` y applets), los montajes virtuales
+      `proc`/`sysfs`/`devpts`/`cgroup2`, la limpieza de cgroup, las
+      autorizaciones de mount/mknod/capability, el modo de nodo socket, el
+      `FsContextHook` y la inyección de `mode=1777` en tmpfs cuando falta
+      `mode=`. `dispatch/fs/meta.rs` convierte los device numbers neutrales a
+      `st_dev`/`st_rdev` Linux con `encode_linux_dev`; `dispatch/fs/mutate.rs`
+      decodifica el `dev_t` Linux de `mknod`/`mknodat` al `device_number`
+      neutral; `linux_views/devpts` usa el `device_number` neutral como
+      `encode_rdev`. `kernel-fs` mantiene fallbacks neutrales vacíos
+      (`sysfs/fallback.rs` y `devfs/catalog.rs`) y el `uevent` Linux se parsea en
+      `linux_views/sysfs/uevent.rs`.
+    - **Red:** `kernel-net` conserva solo el modelo neutral
+      (`network`/`netlink::route`) sin tablas `AF_*`/`ARPHRD_*`/`IF_OPER_*`/
+      `RT_SCOPE_*`/`RTPROT_*`/`RTN_*`/`RT_TABLE_*` ni `network/convert.rs`; los
+      mapeos y codecs rtnetlink viven en
+      `dispatch/net/netlink/route/linux.rs`, `route/wire.rs` y
+      `route/route_wire.rs`; `dispatch/net.rs` instala el
+      `pending_address_writer` y `services/src/net/route.rs` convierte
+      semánticamente.
+    - **Gfx/drivers:** `kernel-gfx` y services no contienen master/auth DRM ni
+      `DrmDevice`/`MockDrm`/`MOCK_MAGIC`; viven en
+      `dispatch/io/drm/master.rs` con hooks neutrales de open/close/VT y nodos
+      DRM 226/0/128 configurables. `io/input/uapi.rs` conserva la uAPI Linux,
+      `io/input/firmware.rs` la política de firmware Linux y
+      `io::install_device_policy()` instala nodos input 13/64, firmware y DRM;
+      `gfx/src/input.rs` y drivers emiten eventos neutrales y el mapeo
+      ASCII/terminal está en `services/src/console/keymap.rs`.
+15. **Frame de señal y tests de layout.** `src/signal_frame.rs` (con
     `kernel-adapter`) implementa el wire Linux x86_64 de `rt_sigframe`,
     `siginfo_t`, `ucontext_t`, `handler_frame`, `sigreturn`, validación canónica
     ring3 y altstack; los tests de layout se movieron desde `kernel-services` a
     este módulo. Los servicios (`signals::deliver`/`sigreturn`) validan y
     delegan en los hooks; sus tests usan un hook fake neutral.
-15. **Compatibilidad Linux add-only.** Los valores de UAPI Linux no se
+16. **Compatibilidad Linux add-only.** Los valores de UAPI Linux no se
     renumeran ni se cambian; cualquier extensión se añade con test canónico de
     valor/tamaño/offset.
 
@@ -263,13 +317,13 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 | L1 | glibc/bash | números y estructuras definidos |
 | L2 | pacman/red | mayoría definidos; red y sockets en `syscall`/`socket` |
 | L3 | systemd | números clave definidos; compatibilidad Arch/systemd en uso |
-| L4 | DRM/input | uAPI/ioctls Linux en `dispatch/io/{drm,input}` sobre modelos neutrales de `kernel-gfx` |
+| L4 | DRM/input | uAPI/ioctls Linux en `dispatch/io/{drm,input}`, master/auth/VT en `dispatch/io/drm/master.rs`, política de nodos/firmware en `io::install_device_policy()` y modelos neutrales en `kernel-gfx`/servicios |
 
 ## 6. Testing
 
-- `cargo test -p abi-linux --offline -- --test-threads=1` en host: **773
+- `cargo test -p abi-linux --offline -- --test-threads=1` en host: **811
   tests** con el default (`kernel-adapter` + `user-runtime`): 50 de contrato
-  standalone + 723 de adaptador (dispatcher, motor seccomp, `signal_frame`,
+  standalone + 761 de adaptador (dispatcher, motor seccomp, `signal_frame`,
   `security_uapi`, `linux_views`, `linux_entry`, `user_runtime` y tests movidos
   de servicios/fs/net/gfx).
 - `cargo test -p abi-linux --no-default-features --offline`: **50 tests** del
@@ -277,12 +331,13 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 - Reparto del contrato: `caps` 3, `convert` 2, `errno` 2, `flags` 5,
   `identity` 1, `mount` 2, `personality` 2, `quota` 2, `seccomp::abi` 2,
   `signal` 2, `socket` 1, `statfs` 2, `structs` 18, `syscall` 2, `time` 1,
-  `types` 2. El adaptador suma 723 tests (dispatcher y tests movidos; los
+  `types` 2. El adaptador suma 761 tests (dispatcher y tests movidos; los
   tests de layout de frame/señal, motor seccomp, `security_uapi`, `linux_views`,
-  `linux_entry` y `user_runtime` incluidos). El dispatcher cubre `fs`,
-  `process`, `net`, `io` (DRM/input/console), `poll/epoll`, `select`, `time`,
-  `sysvipc`, `signal`, `inotify`, `xattr`, `futex`, `misc`, `caps`, `cred`,
-  `clone3`, `misc_extra`, etc.
+  `linux_entry`, `user_runtime`, prioridad CFS, ELF64, `F_SEAL_*`, master/auth
+  DRM y rtnetlink incluidos). El dispatcher cubre `fs`, `process`, `net`, `io`
+  (DRM/input/console), `poll/epoll`, `select`, `time`, `sysvipc`, `signal`,
+  `inotify`, `xattr`, `futex`, `misc`, `caps`, `cred`, `clone3`, `namespace`,
+  `misc_extra`, etc.
 - Se comprueban valores Linux de errno/capabilities/syscalls/señales,
   ida/vuelta y valores de `convert`, descriptor y enrutado de personalidad,
   unión de flags, layouts `size_of`/`align_of`/`offset_of` de estructuras
@@ -303,30 +358,35 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 1. **Fase 1 (completada)**: separación de `abi-linux`, contrato Linux movido,
    `convert`, `personality`, reexportación de tipos neutrales y 50 tests de
    host.
-2. **Fase 2 (completada)**: dispatcher movido a `src/dispatch/` (más de 130
-   archivos) como adaptador fino sobre `kernel-services`, feature
-   `kernel-adapter` default y desactivable para consumidores de
-   biblioteca/kernel; se movieron aquí seccomp (motor),
-   `repos/abi-linux/src/signal_frame.rs`, `security_uapi/`, `linux_views/`,
-   `user_runtime/` y toda la uAPI Linux
-   extraída de red/netlink, DRM/input, proceso/exec/rlimit, montajes, consola,
-   poll/select, SysV IPC y klog; se instalan hooks/vistas con
+2. **Fase 2 (completada)**: dispatcher movido a `src/dispatch/` (136 archivos)
+   como adaptador sobre `kernel-services`, feature `kernel-adapter` default y
+   desactivable para consumidores de biblioteca/kernel; se movieron aquí seccomp
+   (motor), `repos/abi-linux/src/signal_frame.rs`, `security_uapi/`,
+   `linux_views/`, `user_runtime/` y toda la uAPI/política Linux extraída de
+   core/services/fs/net/gfx/drivers (incluida la neutralización de
+   2026-12-29: prioridad CFS, ELF64, `F_SEAL_*`, hooks de montaje, master/auth
+   DRM, rtnetlink, uevent, device numbers, credenciales, wait status, eventfd,
+   namespaces, `BLK*` y `pending_address_writer`); se instalan hooks/vistas con
    `install_kernel_hooks()`/`linux_views::install()`. `kernel` la declara
    opcional y el default native-only no la enlaza; `repos/user` es userland
    nativo KNA-1 sobre `kavrion-abi`.
-3. **Fase 3 (en curso)**: completar los tipos/constantes Linux pendientes y la
-   deuda residual: inventario neutral en `repos/net/src/netlink/route.rs` con el
-   codec rtnetlink ya en `repos/abi-linux/src/dispatch/net/`, fallbacks mínimos
-   en `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`,
-   `repos/services/src/fd/mount.rs`/comentarios residuales, wrapper
-   `dynamic::plan_main(&Elf64Header)`/`ElfError` de
-   `repos/services/src/dynamic/mod.rs` usado por `dispatch/mm.rs`, default
-   `AllowUser` en `repos/core/src/policy.rs` (nativo instala `Strict`) y
-   reloj/timers KNA con polling/yield. Las tablas wire 9P2000.L/netlink
-   (`linux_errno`, `wire_error`/`map_wire_error`) son codecs de protocolo, no
-   frames ABI de userspace.
+3. **Fase 3 (en curso)**: completar los tipos/constantes Linux pendientes
+   (`Rusage`, `SigAction`, `SigSet`) y la deuda residual honesta de servicios
+   (sesión/tty/fork POSIX, DAC chmod/chown, nombres de opciones tmpfs, rutas de
+   nodo y sysfs DRM, `ping_group_range`, comentarios UTS y catálogo devfs de
+   test-support) y de `kernel-fs` (tabla 9P2000.L y comentarios de vistas). El
+   modelo neutral de rutas vive en `repos/net/src/network` y
+   `repos/net/src/netlink/route.rs`; los mapeos rtnetlink están en
+   `repos/abi-linux/src/dispatch/net/netlink/route/linux.rs` y los codecs de
+   ruta en `route/{wire,route_wire}.rs`. `kernel-fs` usa fallbacks neutrales
+   vacíos en `sysfs/fallback.rs` y `devfs/catalog.rs` y el codec de errores
+   9P2000.L (`wire_error`/`map_wire_error`) en `repos/fs/src/ninep/wire.rs`.
+   `kernel-core` usa `Strict` por defecto y `AllowUser` solo lo instala
+   `linux_entry.rs`; no queda wrapper `dynamic::plan_main(&Elf64Header)` ni
+   tablas rtnetlink en `kernel-net`. Los timers KNA con polling/yield y el
+   release firmado/hardware físico siguen pendientes.
 4. **Fase 4 (paquete base presente)**: manifiesto `abi-linux.toml` (schema 1,
-   `default=false`, `contract_tests=50`, `adapter_tests=723`) y `PKGBUILD` de
+   `default=false`, `contract_tests=50`, `adapter_tests=761`) y `PKGBUILD` de
    `kavrion-abi-linux` ya existen; el perfil Arch-compat activa la feature
    `abi-linux` (por ejemplo `xtask uefi` compila con `--features uefi,abi-linux`)
    y el build native-only no la enlaza. Quedan pendientes la
@@ -350,6 +410,23 @@ Deuda y límites:
   TIMER_* y solo `TASK_SPAWN` queda reservado (`NotSupported`); servicios
   nativos completos (transferencia de handles IPC, VM shared/reserve/guard/
   parcial, wait queues) siguen pendientes.
+- Deuda residual honesta en servicios: modelo neutral/POSIX de sesión/tty/fork
+  (`services/src/process/session.rs:85-170`, `tty.rs:32-118`, `fork.rs:57,280`,
+  `limits.rs`), DAC chmod/chown (`services/src/vfs/permissions.rs:197-245`),
+  nombres de opciones tmpfs (`services/src/fd/mount.rs:291-333`), rutas de nodo
+  y sysfs DRM (`services/src/drm/mod.rs:47-49,170-178`,
+  `drm/sysfs_hooks.rs`), `ping_group_range`
+  (`services/src/net/icmp_socket.rs:10-75`), comentarios UTS
+  (`services/src/process/uts.rs`) y catálogo devfs de test-support
+  (`services/src/vfs/state/test_support.rs`). En `kernel-fs` quedan la tabla de
+  errores 9P2000.L (`ninep/wire.rs:5`) y comentarios de vistas (`lib.rs:22`,
+  `sysfs/input.rs`, `sysfs/net.rs`, `drm_connectors.rs`, `fd/ops/meta.rs:398`).
+  Los fixtures Linux x86_64 viven en `repos/tests/userland/linux/` y
+  `build.sh` está gateado por defecto (rc=2; explícito `KAVRION_ABI=linux` OK).
+- `abi-linux.toml` mantiene `signed=false`; `TASK_SPAWN` sigue reservado, los
+  timers KNA usan polling/yield, el userland ring3 nativo, ARM/aarch64,
+  microkernel, el release firmado y el hardware físico quedan fuera de esta
+  pasada.
 - Los tests del dispatcher usan la feature `test-support` de `kernel-services` y
   `lib.rs` reexporta `kernel_services` bajo `kernel-adapter`;
   `repos/kernel/src/abi.rs` apunta a `abi_linux::dispatch::dispatch` y

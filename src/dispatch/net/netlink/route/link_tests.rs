@@ -36,7 +36,7 @@ fn newlink_setlink_loopback_flags_and_unknown_index() {
     assert_eq!(messages.len(), 1);
     assert_ack(&messages[0], 61, 10);
     let snapshot = route_snapshot();
-    assert_eq!(snapshot.link(1).unwrap().flags, IFF_LOOPBACK);
+    assert_eq!(snapshot.link(1).unwrap().flags, LinkFlags::LOOPBACK);
 
     let body = IfInfoMsg {
         index: 1,
@@ -55,7 +55,10 @@ fn newlink_setlink_loopback_flags_and_unknown_index() {
     let messages = send_and_drain(&socket, &bytes);
     assert_eq!(messages.len(), 1);
     assert_ack(&messages[0], 62, 10);
-    assert_eq!(route_snapshot().link(1).unwrap().flags, LOOPBACK_FLAGS);
+    assert_eq!(
+        route_snapshot().link(1).unwrap().flags,
+        LinkFlags::UP | LinkFlags::LOOPBACK | LinkFlags::RUNNING
+    );
 
     let body = IfInfoMsg {
         index: 99,
@@ -144,7 +147,7 @@ fn newaddr_deladdr_update_default_inventory() {
         .find(|entry| entry.address == RouteIp::V4(Ipv4Addr::new(127, 0, 0, 2)))
         .unwrap();
     assert_eq!(added.prefix_len, 32);
-    assert_eq!(added.scope, RT_SCOPE_HOST);
+    assert_eq!(added.scope, RouteScope::Host);
     assert_eq!(added.label, "lo");
     assert_eq!(added.broadcast, Some(Ipv4Addr::new(127, 0, 0, 2)));
 

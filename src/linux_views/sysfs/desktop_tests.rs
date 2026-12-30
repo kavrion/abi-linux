@@ -50,17 +50,50 @@ fn read_all(node: &InodeRef) -> Vec<u8> {
 
 fn connectors() -> Vec<DrmConnectorInfo> {
     vec![DrmConnectorInfo {
-        name: String::from("card0-Virtual-1"),
-        status: String::from("connected"),
+        connector_type: DrmConnectorType::Virtual,
+        connector_type_id: 1,
+        connection: DrmConnectionState::Connected,
         modes: vec![String::from("1024x768"), String::from("640x480")],
         edid: vec![0xab; 128],
         enabled: true,
-        dpms: String::from("On"),
+        dpms: DrmDpms::On,
     }]
 }
 
-fn active_vt() -> String {
-    String::from("tty2")
+fn variant_connectors() -> Vec<DrmConnectorInfo> {
+    vec![
+        DrmConnectorInfo {
+            connector_type: DrmConnectorType::DisplayPort,
+            connector_type_id: 2,
+            connection: DrmConnectionState::Disconnected,
+            modes: Vec::new(),
+            edid: Vec::new(),
+            enabled: false,
+            dpms: DrmDpms::Off,
+        },
+        DrmConnectorInfo {
+            connector_type: DrmConnectorType::HdmiA,
+            connector_type_id: 3,
+            connection: DrmConnectionState::Unknown,
+            modes: Vec::new(),
+            edid: Vec::new(),
+            enabled: false,
+            dpms: DrmDpms::Suspend,
+        },
+        DrmConnectorInfo {
+            connector_type: DrmConnectorType::Edp,
+            connector_type_id: 4,
+            connection: DrmConnectionState::Connected,
+            modes: Vec::new(),
+            edid: Vec::new(),
+            enabled: false,
+            dpms: DrmDpms::Standby,
+        },
+    ]
+}
+
+fn active_vt() -> u16 {
+    2
 }
 
 #[test]
@@ -129,6 +162,42 @@ fn drm_connector_sysfs_publishes_status_modes_and_edid() {
         lookup(&root, "dev/char/226:0").file_type(),
         FileType::Symlink
     );
+    clear_drm_connectors_hook();
+}
+
+#[test]
+fn drm_connector_sysfs_renders_linux_type_status_and_dpms_strings() {
+    set_drm_connectors_hook(variant_connectors);
+    let root = mounted();
+    let entries = names(&lookup(&root, "class/drm"));
+    for name in ["card0-DisplayPort-2", "card0-HDMI-A-3", "card0-eDP-4"] {
+        assert!(entries.contains(&String::from(name)), "missing {name}");
+    }
+    for (path, status, dpms) in [
+        (
+            "devices/virtual/drm/card0-DisplayPort-2",
+            b"disconnected\n".as_slice(),
+            b"Off\n".as_slice(),
+        ),
+        (
+            "devices/virtual/drm/card0-HDMI-A-3",
+            b"unknown\n".as_slice(),
+            b"Suspend\n".as_slice(),
+        ),
+        (
+            "devices/virtual/drm/card0-eDP-4",
+            b"connected\n".as_slice(),
+            b"Standby\n".as_slice(),
+        ),
+    ] {
+        let connector = lookup(&root, path);
+        assert_eq!(read_all(&connector.lookup("status").unwrap()), status);
+        assert_eq!(read_all(&connector.lookup("dpms").unwrap()), dpms);
+        assert_eq!(
+            read_all(&connector.lookup("enabled").unwrap()),
+            b"disabled\n"
+        );
+    }
     clear_drm_connectors_hook();
 }
 

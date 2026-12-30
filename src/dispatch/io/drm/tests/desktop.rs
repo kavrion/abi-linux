@@ -1,5 +1,5 @@
 //! Host tests for desktop-enabling DRM features: syncobj, cursor plane,
-//! gamma LUT, IN_FORMATS/EDID blobs, queue-sequence events and master
+//! gamma LUT, IN_FORMATS/EDID blobs, queue-sequence events and ABI master
 //! revocation on VT switch.
 
 use alloc::vec;
@@ -11,6 +11,8 @@ use crate::kernel_services::fs::char::CharDevice;
 use kernel_core::{KernelError, KernelResult};
 
 use super::super::dispatch_with;
+use super::super::install_hooks;
+use super::super::master;
 use super::support::*;
 use crate::kernel_services::drm::backend::DrmBackend;
 use crate::kernel_services::drm::file::DrmFile;
@@ -379,20 +381,21 @@ fn cursor_plane_gamma_lut_and_in_formats_are_accepted() {
 
 #[test]
 fn vt_switch_revokes_drm_master_and_allows_reacquisition() {
+    install_hooks();
     let backend = alloc::sync::Arc::new(DrmBackend::new());
     let first = DrmFile::new(backend.clone());
     let second = DrmFile::new(backend.clone());
-    assert!(first.is_master());
-    assert!(!second.is_master());
-    backend.revoke_master();
-    assert!(!first.is_master());
+    assert!(master::is_master(&first));
+    assert!(!master::is_master(&second));
+    crate::kernel_services::drm::notify_vt_switch();
+    assert!(!master::is_master(&first));
     let mut user = FakeUser::new();
     assert_eq!(ioctl(&second, DRM_IOCTL_SET_MASTER, 0, &mut user), Ok(0));
-    assert!(second.is_master());
+    assert!(master::is_master(&second));
     // The old session can reacquire after the new master drops it.
     assert_eq!(ioctl(&second, DRM_IOCTL_DROP_MASTER, 0, &mut user), Ok(0));
     assert_eq!(ioctl(&first, DRM_IOCTL_SET_MASTER, 0, &mut user), Ok(0));
-    assert!(first.is_master());
+    assert!(master::is_master(&first));
 
     // Queue-sequence completes immediately with a CRTC_SEQUENCE event.
     let mut user = FakeUser::new();

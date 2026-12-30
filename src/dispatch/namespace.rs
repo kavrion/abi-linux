@@ -54,11 +54,16 @@ pub(super) fn sys_setns(fd: u64, nstype: u64) -> i64 {
     if fd < 0 {
         return Errno::EBADF.as_i64();
     }
-    let nstype = nstype as u32;
+    let kind = match nstype as u32 {
+        0 => crate::kernel_services::fd::NamespaceKind::Any,
+        value if value == CLONE_NEWNS => crate::kernel_services::fd::NamespaceKind::Mount,
+        value if value == CLONE_NEWUTS => crate::kernel_services::fd::NamespaceKind::Uts,
+        _ => return Errno::EINVAL.as_i64(),
+    };
     let slot = crate::kernel_services::process::current_resource_slot()
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
-    match crate::kernel_services::fd::fd_setns(slot, fd as u64, nstype) {
+    match crate::kernel_services::fd::fd_setns(slot, fd as u64, kind) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -88,13 +93,14 @@ fn set_uts_name(ptr: u64, len: u64, domain: bool) -> i64 {
     }
     let len = len as usize;
     let bytes = if len == 0 {
-        &[][..]
+        None
     } else {
         match super::user::user_slice(ptr, len) {
-            Some(bytes) => bytes,
+            Some(bytes) => Some(bytes),
             None => return Errno::EFAULT.as_i64(),
         }
     };
+    let bytes = bytes.as_deref().unwrap_or(&[]);
     let result = if domain {
         crate::kernel_services::process::uts::set_current_domainname(bytes)
     } else {

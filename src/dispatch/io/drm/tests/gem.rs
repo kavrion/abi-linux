@@ -7,12 +7,14 @@ use super::super::uapi::*;
 use kernel_core::KernelError;
 
 use super::super::dispatch_with;
+use super::super::install_hooks;
 use super::support::*;
 use crate::kernel_services::drm::backend::DrmBackend;
 use crate::kernel_services::drm::file::DrmFile;
 
 #[test]
 fn gem_flink_open_close_and_ownership() {
+    install_hooks();
     let backend = Arc::new(DrmBackend::new());
     let first = DrmFile::new(backend.clone());
     let second = DrmFile::new(backend);

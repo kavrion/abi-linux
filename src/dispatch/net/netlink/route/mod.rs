@@ -5,6 +5,7 @@
 //! module owns the Linux wire codec and translates between rtnetlink messages
 //! and the neutral inventory API.
 
+pub(crate) mod linux;
 mod request;
 mod route_request;
 mod route_wire;
@@ -12,11 +13,10 @@ mod wire;
 
 use kernel_core::{KernelError, KernelResult};
 
-use super::super::netlink_uapi::AF_INET as UAPI_AF_INET;
 use crate::dispatch::net::netlink_uapi::{
-    AF_INET6, RTM_DELADDR, RTM_DELLINK, RTM_DELNEIGH, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWLINK,
-    RTM_NEWNEIGH, RTM_NEWROUTE, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_IFADDR,
-    RTNLGRP_IPV6_ROUTE, RTNLGRP_LINK, RTNLGRP_NEIGH,
+    RTM_DELADDR, RTM_DELLINK, RTM_DELNEIGH, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH,
+    RTM_NEWROUTE, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_IFADDR, RTNLGRP_IPV6_ROUTE,
+    RTNLGRP_LINK, RTNLGRP_NEIGH,
 };
 use crate::kernel_services::net_api::netlink::broadcast_group_message;
 
@@ -26,10 +26,12 @@ pub(crate) use super::{
 pub(crate) use crate::dispatch::net::netlink_uapi::*;
 pub(crate) use crate::kernel_services::net_api::netlink::route::{
     DEFAULT_LOOPBACK_IFINDEX, DEFAULT_LOOPBACK_KIND, DEFAULT_LOOPBACK_MTU, DEFAULT_LOOPBACK_NAME,
-    DEFAULT_LOOPBACK_TXQLEN, RouteAddr, RouteEntry, RouteIp, RouteLink, RouteNeighbor,
-    RouteProvider, RouteSnapshot, broadcast_route_addr, broadcast_route_entry,
-    broadcast_route_link, broadcast_route_neighbor, clear_route_provider, route_snapshot,
-    set_route_provider,
+    DEFAULT_LOOPBACK_TXQLEN, DeviceType, IpFamily, LinkFlags, NeighborState, OperState, RouteAddr,
+    RouteEntry, RouteFlags, RouteIp, RouteKind, RouteLink, RouteNeighbor, RouteProtocol,
+    RouteProvider, RouteScope, RouteSnapshot, RouteTable, apply_add_addr, apply_add_neighbor,
+    apply_add_route, apply_del_addr, apply_del_neighbor, apply_del_route, apply_link_flags,
+    broadcast_route_addr, broadcast_route_entry, broadcast_route_link, broadcast_route_neighbor,
+    clear_route_provider, route_exists, route_snapshot, set_route_provider,
 };
 pub(crate) use route_wire::{
     NdMsg, RtMsg, attr_ip, attr_u32, encode_neighbor_event, encode_route_event, find_attr,
@@ -103,9 +105,8 @@ pub(crate) fn broadcast_addr(addr: &RouteAddr, added: bool) -> usize {
 
 pub(crate) fn broadcast_entry(route: &RouteEntry, added: bool) -> usize {
     let group = match route.family {
-        UAPI_AF_INET => RTNLGRP_IPV4_ROUTE,
-        AF_INET6 => RTNLGRP_IPV6_ROUTE,
-        _ => return 0,
+        IpFamily::V4 => RTNLGRP_IPV4_ROUTE,
+        IpFamily::V6 => RTNLGRP_IPV6_ROUTE,
     };
     let msg_type = if added { RTM_NEWROUTE } else { RTM_DELROUTE };
     let message = route_wire::encode_route_event(msg_type, route);

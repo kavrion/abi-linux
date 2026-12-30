@@ -46,15 +46,20 @@ fn names(node: &InodeRef) -> Vec<String> {
 }
 
 fn live_devices() -> Vec<NetDeviceInfo> {
-    let mut lo = NetDeviceInfo::new("lo", 1, 772, "00:00:00:00:00:00");
-    lo.flags = 0x49;
+    let mut lo = NetDeviceInfo::new("lo", 1, NetDeviceType::Loopback, "00:00:00:00:00:00");
+    lo.addr_len = 6;
+    lo.flags = NetLinkFlags::UP | NetLinkFlags::LOOPBACK | NetLinkFlags::RUNNING;
     lo.mtu = 65536;
-    lo.operstate = String::from("unknown");
+    lo.operstate = NetOperState::Unknown;
     lo.carrier = 1;
-    let mut eth0 = NetDeviceInfo::new("eth0", 2, 1, "52:54:00:12:34:56");
-    eth0.flags = 0x1043;
+    let mut eth0 = NetDeviceInfo::new("eth0", 2, NetDeviceType::Ethernet, "52:54:00:12:34:56");
+    eth0.addr_len = 6;
+    eth0.flags = NetLinkFlags::UP
+        | NetLinkFlags::BROADCAST
+        | NetLinkFlags::RUNNING
+        | NetLinkFlags::MULTICAST;
     eth0.mtu = 1500;
-    eth0.operstate = String::from("up");
+    eth0.operstate = NetOperState::Up;
     eth0.carrier = 1;
     eth0.speed = Some(10000);
     eth0.dev_id = 3;
@@ -150,6 +155,84 @@ fn empty_net_hook_removes_interfaces_and_clear_restores_lab_entries() {
     assert_eq!(read_all(&eth0.lookup("operstate").unwrap()), b"up\n");
     let lo = lookup(&root, "devices/virtual/net/lo");
     assert_eq!(lo.lookup("speed").err(), Some(KernelError::NotFound));
+}
+
+fn translation_devices() -> Vec<NetDeviceInfo> {
+    let mut info = NetDeviceInfo::new("edge0", 7, NetDeviceType::Other(512), "00:11:22:33:44:55");
+    info.iflink = 3;
+    info.addr_len = 6;
+    info.addr_assign_type = 1;
+    info.dev_id = 9;
+    info.flags = NetLinkFlags::UP
+        | NetLinkFlags::BROADCAST
+        | NetLinkFlags::DEBUG
+        | NetLinkFlags::LOOPBACK
+        | NetLinkFlags::POINTOPOINT
+        | NetLinkFlags::NOTRAILERS
+        | NetLinkFlags::RUNNING
+        | NetLinkFlags::NOARP
+        | NetLinkFlags::PROMISC
+        | NetLinkFlags::MASTER
+        | NetLinkFlags::SLAVE
+        | NetLinkFlags::MULTICAST
+        | NetLinkFlags::PORTSEL
+        | NetLinkFlags::DYNAMIC
+        | NetLinkFlags::LOWER_UP
+        | NetLinkFlags::DORMANT
+        | NetLinkFlags::ECHO;
+    info.mtu = 1400;
+    info.operstate = NetOperState::Dormant;
+    info.carrier = 0;
+    alloc::vec![info]
+}
+
+#[test]
+fn neutral_net_metadata_translates_to_linux_sysfs_attributes() {
+    set_net_devices_hook(translation_devices);
+    let root = mounted();
+    let edge = lookup(&root, "devices/virtual/net/edge0");
+    assert_eq!(read_all(&edge.lookup("type").unwrap()), b"512\n");
+    assert_eq!(read_all(&edge.lookup("iflink").unwrap()), b"3\n");
+    assert_eq!(read_all(&edge.lookup("addr_len").unwrap()), b"6\n");
+    assert_eq!(read_all(&edge.lookup("addr_assign_type").unwrap()), b"1\n");
+    assert_eq!(read_all(&edge.lookup("dev_id").unwrap()), b"9\n");
+    assert_eq!(read_all(&edge.lookup("flags").unwrap()), b"0x7bdff\n");
+    assert_eq!(read_all(&edge.lookup("mtu").unwrap()), b"1400\n");
+    assert_eq!(read_all(&edge.lookup("operstate").unwrap()), b"dormant\n");
+    assert_eq!(read_all(&edge.lookup("carrier").unwrap()), b"0\n");
+    assert_eq!(edge.lookup("speed").err(), Some(KernelError::NotFound));
+
+    for (state, expected) in [
+        (NetOperState::NotPresent, "notpresent"),
+        (NetOperState::Down, "down"),
+        (NetOperState::LowerLayerDown, "lowerlayerdown"),
+        (NetOperState::Testing, "testing"),
+        (NetOperState::Dormant, "dormant"),
+        (NetOperState::Up, "up"),
+        (NetOperState::Unknown, "unknown"),
+    ] {
+        assert_eq!(super::net::operstate_name(state), expected);
+    }
+    clear_net_devices_hook();
+}
+
+#[test]
+fn neutral_net_snapshot_has_no_linux_wire_policy() {
+    let source = include_str!("../../../../fs/src/sysfs/net.rs");
+    for token in [
+        "ARPHRD",
+        "arp_type",
+        "772",
+        "\"unknown\"",
+        "0x1043",
+        "0x49",
+        "flags: u32",
+    ] {
+        assert!(
+            !source.contains(token),
+            "neutral net snapshot leaked {token:?}"
+        );
+    }
 }
 
 #[test]

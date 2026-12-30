@@ -4,19 +4,21 @@ use alloc::vec::Vec;
 
 use crate::kernel_services::net_api::addr::MacAddr;
 use crate::kernel_services::net_api::netlink::route::{
-    RouteEntry, RouteIp, RouteNeighbor, apply_add_neighbor, apply_add_route, apply_del_neighbor,
-    apply_del_route, route_exists, route_snapshot,
+    NeighborState, RouteEntry, RouteFlags, RouteIp, RouteNeighbor, apply_add_neighbor,
+    apply_add_route, apply_del_neighbor, apply_del_route, route_exists, route_snapshot,
 };
 use kernel_core::{KernelError, KernelResult};
 
 use crate::dispatch::net::netlink_uapi::{
-    AF_INET, AF_INET6, AF_UNSPEC, NDA_DST, NDA_LLADDR, NUD_PERMANENT, RT_TABLE_MAIN, RTA_DST,
-    RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SRC, RTA_TABLE, RTA_VIA,
-    RTM_F_CLONED, RTPROT_UNSPEC,
+    AF_INET, AF_INET6, AF_UNSPEC, NDA_DST, NDA_LLADDR, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH,
+    RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SRC, RTA_TABLE, RTA_VIA, RTM_F_CLONED, RTPROT_UNSPEC,
 };
-use crate::kernel_services::net_api::netlink::route::normalize_route_type;
 
 use super::super::wire::{NetlinkMessage, NlMsgFlags};
+use super::linux::{
+    family_from_wire, family_to_wire, kind_from_wire, neighbor_state_from_wire, protocol_from_wire,
+    request_kind_from_wire, route_flags_from_wire, scope_from_wire, table_from_wire,
+};
 use super::route_wire::{
     NdMsg, RtMsg, attr_ip, attr_u32, find_attr, parse_payload_attrs, push_neighbor_message,
     push_route_message,
@@ -35,14 +37,11 @@ pub(crate) fn route_request_payload<'a>(
     Ok((rtm, attrs))
 }
 
-fn route_table_from_request(rtm: RtMsg, attrs: &[(u16, &[u8])]) -> KernelResult<u32> {
+fn route_table_from_request(rtm: RtMsg, attrs: &[(u16, &[u8])]) -> KernelResult<super::RouteTable> {
     match find_attr(attrs, RTA_TABLE) {
-        Some(bytes) => attr_u32(bytes),
-        None => Ok(if rtm.table == 0 {
-            RT_TABLE_MAIN
-        } else {
-            u32::from(rtm.table)
-        }),
+        Some(bytes) => Ok(table_from_wire(attr_u32(bytes)?)),
+        None if rtm.table == 0 => Ok(super::RouteTable::Main),
+        None => Ok(table_from_wire(u32::from(rtm.table))),
     }
 }
 
@@ -50,6 +49,7 @@ fn build_route_entry(rtm: RtMsg, attrs: &[(u16, &[u8])]) -> KernelResult<RouteEn
     if rtm.family != AF_INET && rtm.family != AF_INET6 {
         return Err(KernelError::AddressFamilyNotSupported);
     }
+    let family = family_from_wire(rtm.family).ok_or(KernelError::AddressFamilyNotSupported)?;
     if rtm.src_len != 0 || find_attr(attrs, RTA_SRC).is_some() {
         return Err(KernelError::OperationNotSupported);
     }
@@ -57,21 +57,23 @@ fn build_route_entry(rtm: RtMsg, attrs: &[(u16, &[u8])]) -> KernelResult<RouteEn
         return Err(KernelError::OperationNotSupported);
     }
     let destination = match find_attr(attrs, RTA_DST) {
-        Some(bytes) => attr_ip(rtm.family, bytes)?,
-        None if rtm.family == AF_INET => {
-            RouteIp::V4(crate::kernel_services::net_api::addr::Ipv4Addr::ANY)
-        }
-        None => RouteIp::V6([0u8; 16]),
+        Some(bytes) => attr_ip(family, bytes)?,
+        None => match family {
+            super::IpFamily::V4 => {
+                RouteIp::V4(crate::kernel_services::net_api::addr::Ipv4Addr::ANY)
+            }
+            super::IpFamily::V6 => RouteIp::V6([0u8; 16]),
+        },
     };
     if rtm.dst_len > destination.prefix_limit() {
         return Err(KernelError::InvalidArgument);
     }
     let gateway = match find_attr(attrs, RTA_GATEWAY) {
-        Some(bytes) => Some(attr_ip(rtm.family, bytes)?),
+        Some(bytes) => Some(attr_ip(family, bytes)?),
         None => None,
     };
     let prefsrc = match find_attr(attrs, RTA_PREFSRC) {
-        Some(bytes) => Some(attr_ip(rtm.family, bytes)?),
+        Some(bytes) => Some(attr_ip(family, bytes)?),
         None => None,
     };
     let ifindex = match find_attr(attrs, RTA_OIF) {
@@ -83,15 +85,15 @@ fn build_route_entry(rtm: RtMsg, attrs: &[(u16, &[u8])]) -> KernelResult<RouteEn
         None => 0,
     };
     Ok(RouteEntry {
-        family: rtm.family,
+        family,
         destination,
         prefix_len: rtm.dst_len,
         tos: rtm.tos,
         table: route_table_from_request(rtm, attrs)?,
-        protocol: rtm.protocol,
-        scope: rtm.scope,
-        route_type: normalize_route_type(rtm.route_type),
-        flags: rtm.flags,
+        protocol: protocol_from_wire(rtm.protocol),
+        scope: scope_from_wire(rtm.scope),
+        route_type: request_kind_from_wire(rtm.route_type),
+        flags: route_flags_from_wire(rtm.flags),
         ifindex,
         gateway,
         priority,
@@ -111,16 +113,19 @@ pub(crate) fn handle_get_route(
             route_request_payload(message)?
         };
         let table_filter = if rtm.table != 0 {
-            Some(u32::from(rtm.table))
+            Some(table_from_wire(u32::from(rtm.table)))
         } else {
             match find_attr(&attrs, RTA_TABLE) {
-                Some(bytes) => Some(attr_u32(bytes)?),
+                Some(bytes) => Some(table_from_wire(attr_u32(bytes)?)),
                 None => None,
             }
         };
+        let protocol_filter =
+            (rtm.protocol != RTPROT_UNSPEC).then(|| protocol_from_wire(rtm.protocol));
+        let kind_filter = (rtm.route_type != 0).then(|| kind_from_wire(rtm.route_type));
         let snapshot = route_snapshot();
         for route in &snapshot.routes {
-            if rtm.family != AF_UNSPEC && route.family != rtm.family {
+            if rtm.family != AF_UNSPEC && family_to_wire(route.family) != rtm.family {
                 continue;
             }
             if let Some(table) = table_filter
@@ -128,10 +133,14 @@ pub(crate) fn handle_get_route(
             {
                 continue;
             }
-            if rtm.protocol != RTPROT_UNSPEC && route.protocol != rtm.protocol {
+            if let Some(protocol) = protocol_filter
+                && route.protocol != protocol
+            {
                 continue;
             }
-            if rtm.route_type != 0 && route.route_type != rtm.route_type {
+            if let Some(kind) = kind_filter
+                && route.route_type != kind
+            {
                 continue;
             }
             push_route_message(
@@ -150,18 +159,20 @@ pub(crate) fn handle_get_route(
     if rtm.family != AF_INET && rtm.family != AF_INET6 {
         return Err(KernelError::AddressFamilyNotSupported);
     }
+    let family = family_from_wire(rtm.family).ok_or(KernelError::AddressFamilyNotSupported)?;
     let Some(dst_bytes) = find_attr(&attrs, RTA_DST) else {
         return Err(KernelError::InvalidArgument);
     };
-    let destination = RouteIp::from_bytes(rtm.family, dst_bytes)?;
+    let destination = RouteIp::from_bytes(family, dst_bytes)?;
     let table_filter = if rtm.table != 0 {
-        Some(u32::from(rtm.table))
+        Some(table_from_wire(u32::from(rtm.table)))
     } else {
         match find_attr(&attrs, RTA_TABLE) {
-            Some(bytes) => Some(attr_u32(bytes)?),
+            Some(bytes) => Some(table_from_wire(attr_u32(bytes)?)),
             None => None,
         }
     };
+    let protocol_filter = (rtm.protocol != RTPROT_UNSPEC).then(|| protocol_from_wire(rtm.protocol));
     let oif = match find_attr(&attrs, RTA_OIF) {
         Some(bytes) => Some(attr_u32(bytes)?),
         None => None,
@@ -171,18 +182,18 @@ pub(crate) fn handle_get_route(
         .routes
         .iter()
         .filter(|route| {
-            route.family == rtm.family
+            route.family == family
                 && route.prefix_matches(destination)
                 && table_filter.is_none_or(|table| route.table == table)
                 && oif.is_none_or(|ifindex| route.ifindex == ifindex)
-                && (rtm.protocol == RTPROT_UNSPEC || route.protocol == rtm.protocol)
+                && protocol_filter.is_none_or(|protocol| route.protocol == protocol)
         })
         .max_by_key(|route| route.prefix_len);
     let Some(route) = found else {
         return Err(KernelError::NetworkUnreachable);
     };
     let mut reply_route = route.clone();
-    reply_route.flags |= RTM_F_CLONED;
+    reply_route.flags |= RouteFlags::CLONED;
     push_route_message(
         replies,
         crate::dispatch::net::netlink_uapi::RTM_NEWROUTE,
@@ -219,13 +230,14 @@ fn build_neighbor(message: &NetlinkMessage<'_>) -> KernelResult<RouteNeighbor> {
     if ndm.family != AF_INET && ndm.family != AF_INET6 {
         return Err(KernelError::AddressFamilyNotSupported);
     }
+    let family = family_from_wire(ndm.family).ok_or(KernelError::AddressFamilyNotSupported)?;
     if ndm.index == 0 {
         return Err(KernelError::InvalidArgument);
     }
     let Some(dst_bytes) = find_attr(&attrs, NDA_DST) else {
         return Err(KernelError::InvalidArgument);
     };
-    let destination = attr_ip(ndm.family, dst_bytes)?;
+    let destination = attr_ip(family, dst_bytes)?;
     let link_address = match find_attr(&attrs, NDA_LLADDR) {
         Some(bytes) if bytes.len() == 6 => {
             let mut octets = [0u8; 6];
@@ -236,15 +248,15 @@ fn build_neighbor(message: &NetlinkMessage<'_>) -> KernelResult<RouteNeighbor> {
         None => MacAddr::ZERO,
     };
     Ok(RouteNeighbor {
-        family: ndm.family,
+        family,
         ifindex: ndm.index,
         state: if ndm.state == 0 {
-            NUD_PERMANENT
+            NeighborState::PERMANENT
         } else {
-            ndm.state
+            neighbor_state_from_wire(ndm.state)
         },
         flags: ndm.flags,
-        route_type: normalize_route_type(ndm.route_type),
+        route_type: request_kind_from_wire(ndm.route_type),
         destination,
         link_address,
     })
@@ -266,13 +278,17 @@ pub(crate) fn handle_get_neighbor(
         let snapshot = route_snapshot();
         for neighbor in &snapshot.neighbors {
             if let Some(ndm) = filter {
-                if ndm.family != AF_UNSPEC && neighbor.family != ndm.family {
+                if ndm.family != AF_UNSPEC && family_to_wire(neighbor.family) != ndm.family {
                     continue;
                 }
                 if ndm.index != 0 && neighbor.ifindex != ndm.index {
                     continue;
                 }
-                if ndm.state != 0 && neighbor.state & ndm.state == 0 {
+                if ndm.state != 0
+                    && !neighbor
+                        .state
+                        .intersects(neighbor_state_from_wire(ndm.state))
+                {
                     continue;
                 }
             }
@@ -291,12 +307,16 @@ pub(crate) fn handle_get_neighbor(
     let ndm = NdMsg::parse(message.payload)?;
     let attrs = parse_payload_attrs(message.payload, NdMsg::LEN)?;
     let wanted_dst = match find_attr(&attrs, NDA_DST) {
-        Some(bytes) => Some(attr_ip(ndm.family, bytes)?),
+        Some(bytes) => {
+            let family =
+                family_from_wire(ndm.family).ok_or(KernelError::AddressFamilyNotSupported)?;
+            Some(attr_ip(family, bytes)?)
+        }
         None => None,
     };
     let snapshot = route_snapshot();
     let found = snapshot.neighbors.iter().find(|neighbor| {
-        (ndm.family == AF_UNSPEC || neighbor.family == ndm.family)
+        (ndm.family == AF_UNSPEC || family_to_wire(neighbor.family) == ndm.family)
             && (ndm.index == 0 || neighbor.ifindex == ndm.index)
             && wanted_dst.is_none_or(|dst| neighbor.destination == dst)
     });

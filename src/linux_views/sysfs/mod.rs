@@ -12,11 +12,11 @@ use kernel_core::KernelResult;
 
 use crate::kernel_services::fs::mount::MountFlags;
 pub use crate::kernel_services::fs::sysfs::{
-    DrmConnectorInfo, INPUT_ABS_COUNT, INPUT_KEY_WORDS, InputAbsInfo, InputDeviceInfo,
-    NetDeviceInfo, Uevent, UeventAction, VtActiveHook, clear_drm_connectors_hook,
-    clear_input_devices_hook, clear_net_devices_hook, clear_uevent_hook, clear_vt_active_hook,
-    set_drm_connectors_hook, set_input_devices_hook, set_net_devices_hook, set_uevent_hook,
-    set_vt_active_hook,
+    DrmConnectionState, DrmConnectorInfo, DrmConnectorType, DrmDpms, InputAbsInfo, InputBitmap,
+    InputDeviceInfo, NetDeviceInfo, NetDeviceType, NetLinkFlags, NetOperState, Uevent,
+    UeventAction, VtActiveHook, clear_drm_connectors_hook, clear_input_devices_hook,
+    clear_net_devices_hook, clear_uevent_hook, clear_vt_active_hook, set_drm_connectors_hook,
+    set_input_devices_hook, set_net_devices_hook, set_uevent_hook, set_vt_active_hook,
 };
 use crate::kernel_services::fs::vfs::{FileSystem, InodeRef};
 
@@ -26,16 +26,12 @@ mod drm_connectors;
 mod input;
 mod net;
 mod node;
+mod uevent;
 mod vt;
 
+pub(crate) use self::uevent::action_name;
 #[cfg(test)]
-mod uevent {
-    pub(super) use super::TEST_LOCK;
-    pub use crate::kernel_services::fs::sysfs::uevent::{Uevent, UeventAction};
-}
-
-#[cfg(test)]
-use crate::kernel_services::fs::sysfs::uevent::parse;
+use self::uevent::{ALL_ACTIONS, parse, parse_action};
 
 #[cfg(test)]
 pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

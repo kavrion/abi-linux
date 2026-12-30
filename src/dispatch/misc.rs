@@ -8,7 +8,14 @@ use abi_linux::Errno;
 use abi_linux::caps::{CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_BOOT};
 use kernel_core::mem::PAGE_SIZE;
 
-use crate::kernel_services::fd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, fd_eventfd};
+use crate::kernel_services::fd::{EventfdFlags, fd_eventfd};
+
+/// Linux `EFD_SEMAPHORE`.
+const EFD_SEMAPHORE: u64 = 0x0000_0001;
+/// Linux `EFD_NONBLOCK`.
+const EFD_NONBLOCK: u64 = 0x0000_0800;
+/// Linux `EFD_CLOEXEC`.
+const EFD_CLOEXEC: u64 = 0x0008_0000;
 use crate::kernel_services::process::{
     Credentials, PrivilegePolicy, current_credentials, process_snapshot, set_current_credentials,
 };
@@ -19,7 +26,7 @@ use crate::security_uapi::securebits::{
 pub(super) use crate::kernel_services::process::reset_dumpable_after_exec;
 pub(crate) use crate::kernel_services::process::{is_subreaper_pid, pdeathsig_for_pid};
 
-use super::user::{user_cstr, user_slice_mut, write_user, write_user_u64};
+use super::user::{user_cstr, user_slice_mut};
 use super::{
     ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, PR_GET_DUMPABLE, PR_GET_NO_NEW_PRIVS,
     PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
@@ -36,10 +43,28 @@ fn current_pid_key() -> u64 {
     crate::kernel_services::process::current_pid()
 }
 
+fn write_user_bytes(ptr: u64, bytes: &[u8]) -> i64 {
+    let Some(mut buffer) = user_slice_mut(ptr, bytes.len()) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.copy_from_slice(bytes);
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
+}
+
+fn commit_user_write(buffer: crate::kernel_services::user_mem::UserWrite) -> i64 {
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
+}
+
 /// `uname(buf)`: copy a Linux `struct utsname` into the user buffer.
 pub(super) fn sys_uname(ptr: u64) -> i64 {
     let size = size_of::<UtsName>();
-    let Some(buffer) = user_slice_mut(ptr, size) else {
+    let Some(mut buffer) = user_slice_mut(ptr, size) else {
         return Errno::EFAULT.as_i64();
     };
 
@@ -73,7 +98,10 @@ pub(super) fn sys_uname(ptr: u64) -> i64 {
         destination.copy_from_slice(field);
         offset += field.len();
     }
-    0
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
 }
 
 fn set_uts_field(field: &mut [u8; 65], value: &str) {
@@ -145,6 +173,11 @@ pub(super) fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
     let slot = crate::kernel_services::process::current_resource_slot()
         .or_else(crate::kernel_services::process::current_index)
         .unwrap_or(0);
+    let flags = EventfdFlags::new(
+        flags & EFD_SEMAPHORE != 0,
+        flags & EFD_NONBLOCK != 0,
+        flags & EFD_CLOEXEC != 0,
+    );
     match fd_eventfd(slot, initval, flags) {
         Ok(fd) => match i64::try_from(fd) {
             Ok(fd) => fd,
@@ -220,7 +253,7 @@ pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64)
             let service = pdeathsig_for_pid(current_pid_key());
             let linux = super::signal::linux_signal(service).unwrap_or(0);
             let value = i32::try_from(linux).unwrap_or(0);
-            if write_user(arg2, value) == 0 {
+            if write_user_bytes(arg2, &value.to_le_bytes()) == 0 {
                 0
             } else {
                 Errno::EFAULT.as_i64()
@@ -241,7 +274,7 @@ pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64)
         }
         PR_GET_CHILD_SUBREAPER => {
             let enabled = i32::from(is_subreaper_pid(current_pid_key()));
-            if write_user(arg2, enabled) == 0 {
+            if write_user_bytes(arg2, &enabled.to_le_bytes()) == 0 {
                 0
             } else {
                 Errno::EFAULT.as_i64()
@@ -293,7 +326,7 @@ pub(super) fn sys_prctl(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64)
             let mut out = [0u8; 16];
             let copy = comm.len().min(15);
             out[..copy].copy_from_slice(&comm[..copy]);
-            write_user(arg2, out)
+            write_user_bytes(arg2, &out)
         }
         PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_CAPBSET_READ | PR_SET_KEEPCAPS
         | PR_SET_SECUREBITS | PR_CAPBSET_DROP | PR_CAP_AMBIENT => apply_prctl(option, arg2, arg3),
@@ -525,7 +558,28 @@ const _: () = {
 /// Load averages are not tracked either and stay `[0, 0, 0]`; `procs` counts
 /// live process slots and `uptime` comes from the calibrated monotonic clock.
 pub(super) fn sys_sysinfo(info_ptr: u64) -> i64 {
-    write_user(info_ptr, build_sysinfo())
+    write_user_bytes(info_ptr, &sysinfo_bytes(build_sysinfo()))
+}
+
+fn sysinfo_bytes(info: SysInfo) -> [u8; SYSINFO_SIZE] {
+    let mut bytes = [0u8; SYSINFO_SIZE];
+    bytes[0..8].copy_from_slice(&info.uptime.to_le_bytes());
+    for (index, load) in info.loads.iter().enumerate() {
+        let offset = 8 + index * 8;
+        bytes[offset..offset + 8].copy_from_slice(&load.to_le_bytes());
+    }
+    bytes[32..40].copy_from_slice(&info.totalram.to_le_bytes());
+    bytes[40..48].copy_from_slice(&info.freeram.to_le_bytes());
+    bytes[48..56].copy_from_slice(&info.sharedram.to_le_bytes());
+    bytes[56..64].copy_from_slice(&info.bufferram.to_le_bytes());
+    bytes[64..72].copy_from_slice(&info.totalswap.to_le_bytes());
+    bytes[72..80].copy_from_slice(&info.freeswap.to_le_bytes());
+    bytes[80..82].copy_from_slice(&info.procs.to_le_bytes());
+    bytes[82..84].copy_from_slice(&info.pad.to_le_bytes());
+    bytes[88..96].copy_from_slice(&info.totalhigh.to_le_bytes());
+    bytes[96..104].copy_from_slice(&info.freehigh.to_le_bytes());
+    bytes[104..108].copy_from_slice(&info.mem_unit.to_le_bytes());
+    bytes
 }
 
 /// Snapshot the sources used by [`sys_sysinfo`].
@@ -578,7 +632,10 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
             Ok(()) => 0,
             Err(error) => error.as_errno().as_i64(),
         },
-        ARCH_GET_FS => write_user_u64(addr, crate::kernel_services::process::current_fs_base()),
+        ARCH_GET_FS => write_user_bytes(
+            addr,
+            &crate::kernel_services::process::current_fs_base().to_le_bytes(),
+        ),
         ARCH_SET_GS | ARCH_GET_GS => Errno::EINVAL.as_i64(),
         _ => Errno::EINVAL.as_i64(),
     }
@@ -611,15 +668,16 @@ pub(super) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
     if len == 0 {
         return 0;
     }
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
     if flags & GRND_RANDOM != 0 && flags & GRND_INSECURE != 0 {
         return Errno::EINVAL.as_i64();
     }
     if flags & GRND_INSECURE != 0 {
-        crate::kernel_services::crypto::random::fill_random_insecure(buffer);
-        return len as i64;
+        crate::kernel_services::crypto::random::fill_random_insecure(buffer.as_mut_slice());
+        let result = commit_user_write(buffer);
+        return if result == 0 { len as i64 } else { result };
     }
     if !kernel_core::rand::is_ready()
         && !crate::kernel_services::crypto::random::seed_from_hardware()
@@ -646,13 +704,15 @@ pub(super) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
             return Errno::EAGAIN.as_i64();
         }
     }
-    if crate::kernel_services::crypto::random::fill_random(buffer) {
-        len as i64
+    if crate::kernel_services::crypto::random::fill_random(buffer.as_mut_slice()) {
+        let result = commit_user_write(buffer);
+        if result == 0 { len as i64 } else { result }
     } else if flags & GRND_NONBLOCK != 0 {
         Errno::EAGAIN.as_i64()
     } else {
-        crate::kernel_services::crypto::random::fill_random_insecure(buffer);
-        len as i64
+        crate::kernel_services::crypto::random::fill_random_insecure(buffer.as_mut_slice());
+        let result = commit_user_write(buffer);
+        if result == 0 { len as i64 } else { result }
     }
 }
 

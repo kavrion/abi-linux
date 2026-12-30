@@ -104,6 +104,136 @@ pub const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 /// `LINUX_CAPABILITY_VERSION_3`: two 32-bit words per capability set.
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
+/// Bit mask with every Linux capability known by this ABI set.
+pub const LINUX_CAP_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
+
+/// Explicit Linux capability number to neutral KNA-1 capability table.
+///
+/// Keeping this table explicit isolates the Linux wire numbering from the
+/// neutral capability numbering. KNA-1 currently fixes compatible values, but
+/// the translation boundary must not assume raw bit identity.
+const LINUX_CAP_TABLE: [(u32, u32); 41] = [
+    (CAP_CHOWN, kavrion_abi::caps::CHOWN),
+    (CAP_DAC_OVERRIDE, kavrion_abi::caps::DAC_OVERRIDE),
+    (CAP_DAC_READ_SEARCH, kavrion_abi::caps::DAC_READ_SEARCH),
+    (CAP_FOWNER, kavrion_abi::caps::FOWNER),
+    (CAP_FSETID, kavrion_abi::caps::FSETID),
+    (CAP_KILL, kavrion_abi::caps::KILL),
+    (CAP_SETGID, kavrion_abi::caps::SETGID),
+    (CAP_SETUID, kavrion_abi::caps::SETUID),
+    (CAP_SETPCAP, kavrion_abi::caps::SETPCAP),
+    (CAP_LINUX_IMMUTABLE, kavrion_abi::caps::IMMUTABLE),
+    (CAP_NET_BIND_SERVICE, kavrion_abi::caps::NET_BIND_SERVICE),
+    (CAP_NET_BROADCAST, kavrion_abi::caps::NET_BROADCAST),
+    (CAP_NET_ADMIN, kavrion_abi::caps::NET_ADMIN),
+    (CAP_NET_RAW, kavrion_abi::caps::NET_RAW),
+    (CAP_IPC_LOCK, kavrion_abi::caps::IPC_LOCK),
+    (CAP_IPC_OWNER, kavrion_abi::caps::IPC_OWNER),
+    (CAP_SYS_MODULE, kavrion_abi::caps::SYS_MODULE),
+    (CAP_SYS_RAWIO, kavrion_abi::caps::SYS_RAWIO),
+    (CAP_SYS_CHROOT, kavrion_abi::caps::SYS_CHROOT),
+    (CAP_SYS_PTRACE, kavrion_abi::caps::SYS_PTRACE),
+    (CAP_SYS_PACCT, kavrion_abi::caps::SYS_PACCT),
+    (CAP_SYS_ADMIN, kavrion_abi::caps::SYS_ADMIN),
+    (CAP_SYS_BOOT, kavrion_abi::caps::SYS_BOOT),
+    (CAP_SYS_NICE, kavrion_abi::caps::SYS_NICE),
+    (CAP_SYS_RESOURCE, kavrion_abi::caps::SYS_RESOURCE),
+    (CAP_SYS_TIME, kavrion_abi::caps::SYS_TIME),
+    (CAP_SYS_TTY_CONFIG, kavrion_abi::caps::SYS_TTY_CONFIG),
+    (CAP_MKNOD, kavrion_abi::caps::MKNOD),
+    (CAP_LEASE, kavrion_abi::caps::LEASE),
+    (CAP_AUDIT_WRITE, kavrion_abi::caps::AUDIT_WRITE),
+    (CAP_AUDIT_CONTROL, kavrion_abi::caps::AUDIT_CONTROL),
+    (CAP_SETFCAP, kavrion_abi::caps::SETFCAP),
+    (CAP_MAC_OVERRIDE, kavrion_abi::caps::MAC_OVERRIDE),
+    (CAP_MAC_ADMIN, kavrion_abi::caps::MAC_ADMIN),
+    (CAP_SYSLOG, kavrion_abi::caps::SYSLOG),
+    (CAP_WAKE_ALARM, kavrion_abi::caps::WAKE_ALARM),
+    (CAP_BLOCK_SUSPEND, kavrion_abi::caps::BLOCK_SUSPEND),
+    (CAP_AUDIT_READ, kavrion_abi::caps::AUDIT_READ),
+    (CAP_PERFMON, kavrion_abi::caps::PERFMON),
+    (CAP_BPF, kavrion_abi::caps::BPF),
+    (
+        CAP_CHECKPOINT_RESTORE,
+        kavrion_abi::caps::CHECKPOINT_RESTORE,
+    ),
+];
+
+/// Translate one Linux capability number into its neutral KNA-1 number.
+///
+/// Returns `None` for numbers outside `0..=CAP_LAST_CAP`.
+pub const fn linux_cap_to_neutral(linux_cap: u32) -> Option<u32> {
+    let mut index = 0usize;
+    while index < LINUX_CAP_TABLE.len() {
+        if LINUX_CAP_TABLE[index].0 == linux_cap {
+            return Some(LINUX_CAP_TABLE[index].1);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Translate one neutral KNA-1 capability number into its Linux number.
+///
+/// Returns `None` for numbers outside the KNA-1 capability contract.
+pub const fn neutral_to_linux(neutral_cap: u32) -> Option<u32> {
+    let mut index = 0usize;
+    while index < LINUX_CAP_TABLE.len() {
+        if LINUX_CAP_TABLE[index].1 == neutral_cap {
+            return Some(LINUX_CAP_TABLE[index].0);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Translate a Linux capability bit mask into the neutral KNA-1 bit mask.
+///
+/// Unknown Linux bits above [`CAP_LAST_CAP`] are truncated, matching the
+/// existing `capget`/`capset` word policy (Linux also limits the sets through
+/// the capability bounding/last-cap checks; this kernel stores only modelled
+/// bits). Callers that must reject malformed wire data, such as
+/// `security.capability` parsing, use [`linux_mask_to_neutral_mask_checked`].
+pub const fn linux_mask_to_neutral_mask(linux_mask: u64) -> u64 {
+    let mut neutral = 0u64;
+    let mut index = 0usize;
+    while index < LINUX_CAP_TABLE.len() {
+        let (linux_cap, neutral_cap) = LINUX_CAP_TABLE[index];
+        if linux_mask & (1u64 << linux_cap) != 0 {
+            neutral |= 1u64 << neutral_cap;
+        }
+        index += 1;
+    }
+    neutral
+}
+
+/// Translate a neutral KNA-1 capability bit mask into a Linux bit mask.
+///
+/// Unknown neutral bits are truncated to the modelled capability range.
+pub const fn neutral_mask_to_linux_mask(neutral_mask: u64) -> u64 {
+    let mut linux = 0u64;
+    let mut index = 0usize;
+    while index < LINUX_CAP_TABLE.len() {
+        let (linux_cap, neutral_cap) = LINUX_CAP_TABLE[index];
+        if neutral_mask & (1u64 << neutral_cap) != 0 {
+            linux |= 1u64 << linux_cap;
+        }
+        index += 1;
+    }
+    linux
+}
+
+/// Translate a Linux capability mask, rejecting bits above [`CAP_LAST_CAP`].
+///
+/// This stricter form is used by wire formats whose unknown capability bits
+/// must be rejected as malformed instead of silently truncated.
+pub const fn linux_mask_to_neutral_mask_checked(linux_mask: u64) -> Option<u64> {
+    if linux_mask & !LINUX_CAP_MASK != 0 {
+        return None;
+    }
+    Some(linux_mask_to_neutral_mask(linux_mask))
+}
+
 /// Number of [`CapUserData`] entries used by `version`.
 ///
 /// Versions 2 and 3 both carry two entries; version 1 only carries the low
@@ -159,6 +289,75 @@ mod tests {
         assert_eq!(capability_data_entries(LINUX_CAPABILITY_VERSION_2), Some(2));
         assert_eq!(capability_data_entries(LINUX_CAPABILITY_VERSION_3), Some(2));
         assert_eq!(capability_data_entries(0x2008_0521), None);
+    }
+
+    #[test]
+    fn capability_translation_helpers_cover_every_linux_capability() {
+        assert_eq!(CAP_LAST_CAP, kavrion_abi::caps::LAST_CAP);
+        assert_eq!(LINUX_CAP_MASK, kavrion_abi::caps::ALL);
+        assert_eq!(LINUX_CAP_TABLE.len(), CAP_LAST_CAP as usize + 1);
+
+        let mut linux_seen = 0u64;
+        let mut neutral_seen = 0u64;
+        for linux in 0..=CAP_LAST_CAP {
+            let neutral = linux_cap_to_neutral(linux).expect("known Linux capability");
+            assert_eq!(neutral, linux, "KNA-1 compatible capability value {linux}");
+            assert_eq!(neutral_to_linux(neutral), Some(linux));
+            assert_eq!(linux_mask_to_neutral_mask(1u64 << linux), 1u64 << neutral);
+            assert_eq!(neutral_mask_to_linux_mask(1u64 << neutral), 1u64 << linux);
+            assert_eq!(
+                linux_mask_to_neutral_mask_checked(1u64 << linux),
+                Some(1u64 << neutral)
+            );
+            assert_eq!(linux_seen & (1u64 << linux), 0);
+            assert_eq!(neutral_seen & (1u64 << neutral), 0);
+            linux_seen |= 1u64 << linux;
+            neutral_seen |= 1u64 << neutral;
+        }
+        assert_eq!(linux_seen, LINUX_CAP_MASK);
+        assert_eq!(neutral_seen, kavrion_abi::caps::ALL);
+    }
+
+    #[test]
+    fn capability_translation_rejects_or_truncates_unknown_bits_by_policy() {
+        assert_eq!(linux_cap_to_neutral(CAP_LAST_CAP + 1), None);
+        assert_eq!(linux_cap_to_neutral(u32::MAX), None);
+        assert_eq!(neutral_to_linux(kavrion_abi::caps::LAST_CAP + 1), None);
+        assert_eq!(neutral_to_linux(u32::MAX), None);
+
+        // Mask conversion truncates unknown bits (capget/capset policy).
+        let unknown = 1u64 << (CAP_LAST_CAP + 1);
+        assert_eq!(unknown & LINUX_CAP_MASK, 0);
+        assert_eq!(linux_mask_to_neutral_mask(u64::MAX), kavrion_abi::caps::ALL);
+        assert_eq!(
+            linux_mask_to_neutral_mask(LINUX_CAP_MASK | unknown),
+            kavrion_abi::caps::ALL
+        );
+        assert_eq!(
+            linux_mask_to_neutral_mask((1u64 << 7) | unknown | (1u64 << 63)),
+            1u64 << kavrion_abi::caps::SETUID
+        );
+        assert_eq!(neutral_mask_to_linux_mask(u64::MAX), LINUX_CAP_MASK);
+        assert_eq!(
+            neutral_mask_to_linux_mask(
+                kavrion_abi::caps::ALL | (1u64 << (kavrion_abi::caps::LAST_CAP + 1))
+            ),
+            LINUX_CAP_MASK
+        );
+
+        // Checked conversion rejects unknown wire bits (file caps policy).
+        assert_eq!(
+            linux_mask_to_neutral_mask_checked(LINUX_CAP_MASK),
+            Some(kavrion_abi::caps::ALL)
+        );
+        assert_eq!(linux_mask_to_neutral_mask_checked(unknown), None);
+        assert_eq!(linux_mask_to_neutral_mask_checked(1u64 << 41), None);
+        assert_eq!(linux_mask_to_neutral_mask_checked(1u64 << 63), None);
+        assert_eq!(linux_mask_to_neutral_mask_checked(u64::MAX), None);
+        assert_eq!(
+            linux_mask_to_neutral_mask_checked((1u64 << CAP_CHOWN) | (1u64 << CAP_BPF)),
+            Some((1u64 << kavrion_abi::caps::CHOWN) | (1u64 << kavrion_abi::caps::BPF))
+        );
     }
 
     #[test]

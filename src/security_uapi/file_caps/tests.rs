@@ -164,6 +164,60 @@ fn parse_rejects_malformed_capabilities() {
 }
 
 #[test]
+fn file_capability_wire_words_translate_through_neutral_capability_masks() {
+    use crate::caps::{
+        CAP_CHECKPOINT_RESTORE, CAP_CHOWN, CAP_MAC_OVERRIDE, LINUX_CAP_MASK,
+        linux_mask_to_neutral_mask, neutral_mask_to_linux_mask,
+    };
+
+    // Bit 32 and bit 40 live in the high Linux word and must map to the
+    // neutral MAC_OVERRIDE/CHECKPOINT_RESTORE masks explicitly.
+    let linux_permitted =
+        (1u64 << CAP_CHOWN) | (1u64 << CAP_MAC_OVERRIDE) | (1u64 << CAP_CHECKPOINT_RESTORE);
+    let bytes = v2(true, linux_permitted, 0, 2, 0);
+    let parsed = FileCapability::parse(&bytes).unwrap();
+    assert_eq!(
+        parsed.permitted,
+        (bit(CHOWN) | bit(MAC_OVERRIDE) | bit(LAST_CAP))
+    );
+    assert_eq!(
+        parsed.permitted,
+        linux_mask_to_neutral_mask(linux_permitted)
+    );
+
+    // Revision-2 encoding translates the neutral masks back to Linux words.
+    let encoded = parsed.encode_v2();
+    let word_low = u32::from_le_bytes(encoded[4..8].try_into().unwrap());
+    let word_high = u32::from_le_bytes(encoded[12..16].try_into().unwrap());
+    assert_eq!(
+        u64::from(word_low) | (u64::from(word_high) << 32),
+        neutral_mask_to_linux_mask(parsed.permitted)
+    );
+    assert_eq!(
+        u64::from(word_low) | (u64::from(word_high) << 32),
+        linux_permitted
+    );
+
+    // Any bit above CAP_LAST_CAP in either wire word is malformed.
+    for high in [1u64 << (LAST_CAP + 1), 1u64 << 63, 1u64 << 32] {
+        if high & LINUX_CAP_MASK == 0 {
+            let bytes = v2(false, high, 0, 2, 0);
+            assert_eq!(
+                FileCapability::parse(&bytes).err(),
+                Some(KernelError::InvalidArgument),
+                "permitted high word {high:#x}"
+            );
+            let bytes = v2(false, 0, high, 2, 0);
+            assert_eq!(
+                FileCapability::parse(&bytes).err(),
+                Some(KernelError::InvalidArgument),
+                "inheritable high word {high:#x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn exec_applies_permitted_effective_inheritable_and_bounding() {
     let mut old = unprivileged(1000, 1000);
     old.caps.inheritable = bit(CHOWN);
@@ -333,6 +387,77 @@ fn nosuid_and_foreign_rootid_suppress_privilege_gain() {
     apply_exec_credentials_with_caps(&mut creds, &img, None, false);
     assert_eq!(creds.euid, 1000);
     let _ = (LAST_CAP, NET_ADMIN);
+}
+
+#[test]
+fn plan_reports_secure_setuid_file_cap_and_normal_transitions() {
+    let old = unprivileged(1000, 2000);
+
+    let (normal, normal_policy, normal_secure) =
+        plan_exec_credentials(&old, &ExecImage::default(), false);
+    assert_eq!(normal.uid, 1000);
+    assert_eq!(normal.euid, 1000);
+    assert_eq!(normal.gid, 2000);
+    assert_eq!(normal.egid, 2000);
+    assert!(!normal_policy.privileged);
+    assert!(!normal_secure);
+
+    let setuid = ExecImage {
+        setuid: true,
+        uid: 0,
+        ..ExecImage::default()
+    };
+    let (elevated, policy, secure) = plan_exec_credentials(&old, &setuid, false);
+    assert_eq!(elevated.uid, 1000);
+    assert_eq!(elevated.euid, 0);
+    assert_eq!(elevated.suid, 0);
+    assert_eq!(elevated.fsuid, 0);
+    assert!(policy.privileged);
+    assert!(secure);
+
+    let file_caps = v2(true, bit(SYS_ADMIN), 0, 2, 0);
+    let file_cap_image = ExecImage {
+        file_privilege: Some(FilePrivilege { data: file_caps }),
+        ..ExecImage::default()
+    };
+    let (capped, policy, secure) = plan_exec_credentials(&old, &file_cap_image, false);
+    assert_eq!(capped.euid, 1000);
+    assert_eq!(capped.caps.permitted, bit(SYS_ADMIN));
+    assert_eq!(capped.caps.effective, bit(SYS_ADMIN));
+    assert!(policy.privileged);
+    assert!(secure);
+}
+
+#[test]
+fn plan_suppresses_secure_transitions_for_no_new_privs_and_nosuid() {
+    let old = unprivileged(1000, 1000);
+    let setuid = ExecImage {
+        setuid: true,
+        uid: 0,
+        ..ExecImage::default()
+    };
+    let (plain, _, secure) = plan_exec_credentials(&old, &setuid, true);
+    assert_eq!(plain.euid, 1000);
+    assert!(!secure);
+
+    let nosuid = ExecImage {
+        nosuid: true,
+        ..setuid
+    };
+    let (plain, _, secure) = plan_exec_credentials(&old, &nosuid, false);
+    assert_eq!(plain.euid, 1000);
+    assert!(!secure);
+
+    let file_cap_image = ExecImage {
+        file_privilege: Some(FilePrivilege {
+            data: v2(true, bit(SYS_ADMIN), 0, 2, 0),
+        }),
+        ..ExecImage::default()
+    };
+    let (plain, _, secure) = plan_exec_credentials(&old, &file_cap_image, true);
+    assert_eq!(plain.caps.permitted, 0);
+    assert_eq!(plain.caps.effective, 0);
+    assert!(!secure);
 }
 
 #[test]

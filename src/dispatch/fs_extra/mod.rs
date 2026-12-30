@@ -16,17 +16,16 @@ use alloc::format;
 use alloc::string::String;
 use core::mem::size_of;
 
-use crate::kernel_services::fs::mount::MountFlags;
-use crate::kernel_services::fs::vfs::{S_IFBLK, S_IFCHR, S_IFLNK, S_IFMT};
+use crate::kernel_services::fs::vfs::{S_IFLNK, S_IFMT};
 use abi_linux::Errno;
-use abi_linux::flags::OpenFlags;
 use abi_linux::flags::xattr::{CREATE as XATTR_CREATE, REPLACE as XATTR_REPLACE};
+use abi_linux::flags::{LINUX_O_EMPTYPATH, OpenFlags, open_flags_from_linux};
 use abi_linux::structs::{OpenHow, XattrArgs};
 use abi_linux::types::at;
 use kernel_core::KernelError;
 
 use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
-use super::user::{read_user, user_cstr, user_slice, user_slice_mut};
+use super::user::{read_user, user_cstr, user_slice, user_slice_mut, validate_user_write};
 use super::xattr::{fd_inode, read_name, read_value, set_xattr_inode, write_inode_path};
 
 mod copy;
@@ -86,10 +85,6 @@ fn decode_fd(value: u64) -> Result<u64, Errno> {
     } else {
         Ok(fd as u64)
     }
-}
-
-fn openat2_mount_flags(path: &str) -> MountFlags {
-    crate::kernel_services::vfs::mount_flags_for_path(path)
 }
 
 fn openat2_mount_id(path: &str) -> Option<u64> {
@@ -229,10 +224,12 @@ pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) ->
             return Errno::EINVAL.as_i64();
         }
     }
-    if how.flags & !OPENAT2_ALLOWED_FLAGS != 0 {
+    let empty_path_allowed = how.flags & u64::from(LINUX_O_EMPTYPATH) != 0;
+    let effective_flags = how.flags & !u64::from(LINUX_O_EMPTYPATH);
+    if effective_flags & !OPENAT2_ALLOWED_FLAGS != 0 {
         return Errno::EINVAL.as_i64();
     }
-    if how.flags & 0o3 == 0o3 {
+    if effective_flags & 0o3 == 0o3 {
         return Errno::EINVAL.as_i64();
     }
     if how.mode & !0o7777 != 0 {
@@ -252,7 +249,28 @@ pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) ->
         Err(errno) => return errno.as_i64(),
     };
     if path.is_empty() {
-        return Errno::ENOENT.as_i64();
+        if !empty_path_allowed {
+            return Errno::ENOENT.as_i64();
+        }
+        if effective_flags & (O_CREAT | O_TMPFILE) != 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        let dirfd_i = decode_dirfd(dirfd);
+        let Ok(fd) = u64::try_from(dirfd_i) else {
+            return Errno::EBADF.as_i64();
+        };
+        let Ok(raw_flags) = u32::try_from(effective_flags) else {
+            return Errno::EINVAL.as_i64();
+        };
+        let flags = match open_flags_from_linux(raw_flags) {
+            Some(flags) => flags,
+            None => return Errno::EINVAL.as_i64(),
+        };
+        let mode = super::fs::masked_mode(how.mode as u32);
+        return match crate::kernel_services::fd::fd_reopen(active_slot(), fd, flags, mode) {
+            Ok(new_fd) => i64::try_from(new_fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+            Err(error) => error.as_errno().as_i64(),
+        };
     }
     let dirfd_i = decode_dirfd(dirfd);
     let beneath = how.resolve & RESOLVE_BENEATH != 0;
@@ -308,7 +326,13 @@ pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) ->
     {
         return errno.as_i64();
     }
-    let flags = OpenFlags(how.flags as u32);
+    let Ok(raw_flags) = u32::try_from(effective_flags) else {
+        return Errno::EINVAL.as_i64();
+    };
+    let flags = match open_flags_from_linux(raw_flags) {
+        Some(flags) => flags,
+        None => return Errno::EINVAL.as_i64(),
+    };
     let follow_final = !flags.contains(OpenFlags::NOFOLLOW);
     let absolute = if in_root || beneath {
         match crate::kernel_services::vfs::resolve_root_path(&base, &base, &path, follow_final) {
@@ -334,24 +358,6 @@ pub(super) fn sys_openat2(dirfd: u64, path_ptr: u64, how_ptr: u64, size: u64) ->
         let target_mount = openat2_mount_id(&absolute);
         if base_mount.is_none() || target_mount.is_none() || base_mount != target_mount {
             return Errno::EXDEV.as_i64();
-        }
-    }
-    if flags.contains(OpenFlags::NOFOLLOW)
-        && !flags.contains(OpenFlags::PATH)
-        && let Ok(meta) = crate::kernel_services::vfs::lstat_path(&absolute)
-        && meta.mode & S_IFMT == S_IFLNK
-    {
-        if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
-            return Errno::EEXIST.as_i64();
-        }
-        return Errno::ELOOP.as_i64();
-    }
-    if openat2_mount_flags(&absolute).contains(MountFlags::NODEV)
-        && let Ok(meta) = crate::kernel_services::vfs::stat_path(&absolute)
-    {
-        let kind = meta.mode & S_IFMT;
-        if kind == S_IFCHR || kind == S_IFBLK {
-            return Errno::EACCES.as_i64();
         }
     }
     let mode = super::fs::masked_mode(how.mode as u32);
@@ -407,12 +413,10 @@ fn read_offset(ptr: u64) -> Result<Option<u64>, Errno> {
     if ptr == 0 {
         return Ok(None);
     }
-    let Some(bytes) = user_slice_mut(ptr, size_of::<i64>()) else {
+    if !validate_user_write(ptr, size_of::<i64>()) {
         return Err(Errno::EFAULT);
-    };
-    let mut raw = [0u8; 8];
-    raw.copy_from_slice(bytes);
-    let value = i64::from_le_bytes(raw);
+    }
+    let value = read_user::<i64>(ptr)?;
     if value < 0 {
         return Err(Errno::EINVAL);
     }
@@ -421,10 +425,11 @@ fn read_offset(ptr: u64) -> Result<Option<u64>, Errno> {
 
 fn write_offset(ptr: u64, value: u64) -> Result<(), Errno> {
     let value = i64::try_from(value).map_err(|_| Errno::EOVERFLOW)?;
-    let Some(bytes) = user_slice_mut(ptr, size_of::<i64>()) else {
+    let Some(mut bytes) = user_slice_mut(ptr, size_of::<i64>()) else {
         return Err(Errno::EFAULT);
     };
-    bytes.copy_from_slice(&value.to_le_bytes());
+    bytes.as_mut_slice().copy_from_slice(&value.to_le_bytes());
+    bytes.commit().map_err(|_| Errno::EFAULT)?;
     Ok(())
 }
 
@@ -518,7 +523,7 @@ pub(super) fn sys_setxattrat(
             Ok(inode) => inode,
             Err(errno) => return errno.as_i64(),
         };
-        return set_xattr_inode(&inode, recorded.as_deref(), &name, value, args.flags);
+        return set_xattr_inode(&inode, recorded.as_deref(), &name, &value, args.flags);
     }
     let absolute = if at_flags & AT_SYMLINK_NOFOLLOW != 0 {
         resolve_dirfd_nofollow(dirfd, &path)
@@ -533,7 +538,7 @@ pub(super) fn sys_setxattrat(
         Ok(inode) => inode,
         Err(errno) => return errno.as_i64(),
     };
-    set_xattr_inode(&inode, Some(&absolute), &name, value, args.flags)
+    set_xattr_inode(&inode, Some(&absolute), &name, &value, args.flags)
 }
 
 /// Keep the file small and document the `OpenFlags` relation used by callers.

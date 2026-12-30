@@ -47,7 +47,7 @@ impl UserCopy for KernelUser {
             return Ok(());
         }
         let source = user_slice(ptr, out.len()).ok_or(KernelError::Fault)?;
-        out.copy_from_slice(source);
+        out.copy_from_slice(source.as_slice());
         Ok(())
     }
 
@@ -55,8 +55,9 @@ impl UserCopy for KernelUser {
         if data.is_empty() {
             return Ok(());
         }
-        let target = user_slice_mut(ptr, data.len()).ok_or(KernelError::Fault)?;
+        let mut target = user_slice_mut(ptr, data.len()).ok_or(KernelError::Fault)?;
         target.copy_from_slice(data);
+        target.commit()?;
         Ok(())
     }
 }

@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::kernel_services::gfx_api::drm::{
-    BlobData, CapValue, Capability, ClientCapability, ConnectionState, ConnectorType,
+    BlobData, CapValue, Capability, ClientCapability, ConnectionState, ConnectorType, DirtyFlags,
     DisplayFormat, DisplayMode, DrmEvent, EncoderType, FormatModifier, FramebufferFlags, ModeType,
     ObjectType, PageFlipFlags,
 };
@@ -11,8 +11,9 @@ use crate::kernel_services::gfx_api::drm::{
 use super::uapi::*;
 use super::wire::Wire;
 use crate::kernel_services::drm::events::DrmEventCodec;
-use crate::kernel_services::drm::props::ModeCodec;
-use crate::kernel_services::drm::props::PropertyFlags;
+use crate::kernel_services::drm::props::{
+    ModeCodec, PropertyEnumName, PropertyFlags, PropertyKind,
+};
 
 pub fn capability_from_uapi(value: u64) -> Option<Capability> {
     Some(match value {
@@ -92,12 +93,212 @@ pub fn modifier_to_uapi(value: FormatModifier) -> u64 {
     }
 }
 
-pub fn framebuffer_flags_from_uapi(value: u32) -> FramebufferFlags {
-    FramebufferFlags(value)
+pub fn framebuffer_flags_from_uapi(value: u32) -> Option<FramebufferFlags> {
+    let known = DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS;
+    if value & !known != 0 {
+        return None;
+    }
+    let mut flags = FramebufferFlags::EMPTY;
+    if value & DRM_MODE_FB_INTERLACED != 0 {
+        flags = flags.union(FramebufferFlags::INTERLACED);
+    }
+    if value & DRM_MODE_FB_MODIFIERS != 0 {
+        flags = flags.union(FramebufferFlags::MODIFIERS);
+    }
+    Some(flags)
 }
 
-pub fn page_flip_flags_from_uapi(value: u32) -> PageFlipFlags {
-    PageFlipFlags(value)
+pub fn framebuffer_flags_to_uapi(flags: FramebufferFlags) -> Option<u32> {
+    let known = FramebufferFlags::INTERLACED.union(FramebufferFlags::MODIFIERS);
+    if flags.raw() & !known.raw() != 0 {
+        return None;
+    }
+    let mut out = 0;
+    if flags.contains(FramebufferFlags::INTERLACED) {
+        out |= DRM_MODE_FB_INTERLACED;
+    }
+    if flags.contains(FramebufferFlags::MODIFIERS) {
+        out |= DRM_MODE_FB_MODIFIERS;
+    }
+    Some(out)
+}
+
+pub fn page_flip_flags_from_uapi(value: u32) -> Option<PageFlipFlags> {
+    if value & !DRM_MODE_PAGE_FLIP_FLAGS != 0 {
+        return None;
+    }
+    let mut flags = PageFlipFlags::EMPTY;
+    if value & DRM_MODE_PAGE_FLIP_EVENT != 0 {
+        flags = flags.union(PageFlipFlags::EVENT);
+    }
+    if value & DRM_MODE_PAGE_FLIP_ASYNC != 0 {
+        flags = flags.union(PageFlipFlags::ASYNC);
+    }
+    if value & DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE != 0 {
+        flags = flags.union(PageFlipFlags::TARGET_ABSOLUTE);
+    }
+    if value & DRM_MODE_PAGE_FLIP_TARGET_RELATIVE != 0 {
+        flags = flags.union(PageFlipFlags::TARGET_RELATIVE);
+    }
+    Some(flags)
+}
+
+#[allow(dead_code)]
+pub fn page_flip_flags_to_uapi(flags: PageFlipFlags) -> Option<u32> {
+    if flags.raw() & !PageFlipFlags::ALL.raw() != 0 {
+        return None;
+    }
+    let mut out = 0;
+    if flags.contains(PageFlipFlags::EVENT) {
+        out |= DRM_MODE_PAGE_FLIP_EVENT;
+    }
+    if flags.contains(PageFlipFlags::ASYNC) {
+        out |= DRM_MODE_PAGE_FLIP_ASYNC;
+    }
+    if flags.contains(PageFlipFlags::TARGET_ABSOLUTE) {
+        out |= DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE;
+    }
+    if flags.contains(PageFlipFlags::TARGET_RELATIVE) {
+        out |= DRM_MODE_PAGE_FLIP_TARGET_RELATIVE;
+    }
+    Some(out)
+}
+
+pub fn dirty_flags_from_uapi(value: u32) -> Option<DirtyFlags> {
+    if value & !DRM_MODE_FB_DIRTY_FLAGS != 0 {
+        return None;
+    }
+    let mut flags = DirtyFlags::EMPTY;
+    if value & DRM_MODE_FB_DIRTY_ANNOTATE_COPY != 0 {
+        flags = flags.union(DirtyFlags::ANNOTATE_COPY);
+    }
+    if value & DRM_MODE_FB_DIRTY_ANNOTATE_FILL != 0 {
+        flags = flags.union(DirtyFlags::ANNOTATE_FILL);
+    }
+    Some(flags)
+}
+
+#[allow(dead_code)]
+pub fn dirty_flags_to_uapi(flags: DirtyFlags) -> Option<u32> {
+    if flags.raw() & !DirtyFlags::ALL.raw() != 0 {
+        return None;
+    }
+    let mut out = 0;
+    if flags.contains(DirtyFlags::ANNOTATE_COPY) {
+        out |= DRM_MODE_FB_DIRTY_ANNOTATE_COPY;
+    }
+    if flags.contains(DirtyFlags::ANNOTATE_FILL) {
+        out |= DRM_MODE_FB_DIRTY_ANNOTATE_FILL;
+    }
+    Some(out)
+}
+
+pub fn mode_type_from_uapi(value: u32) -> Option<ModeType> {
+    let known = DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
+    if value & !known != 0 {
+        return None;
+    }
+    Some(ModeType {
+        preferred: value & DRM_MODE_TYPE_PREFERRED != 0,
+        driver: value & DRM_MODE_TYPE_DRIVER != 0,
+    })
+}
+
+pub fn mode_type_to_uapi(kind: ModeType) -> u32 {
+    let mut out = 0;
+    if kind.preferred {
+        out |= DRM_MODE_TYPE_PREFERRED;
+    }
+    if kind.driver {
+        out |= DRM_MODE_TYPE_DRIVER;
+    }
+    out
+}
+
+pub fn property_name_to_uapi(kind: PropertyKind) -> &'static str {
+    match kind {
+        PropertyKind::PowerState => "DPMS",
+        PropertyKind::CrtcObject => "CRTC_ID",
+        PropertyKind::CrtcActive => "ACTIVE",
+        PropertyKind::ModeBlob => "MODE_ID",
+        PropertyKind::PlaneKind => "type",
+        PropertyKind::FramebufferObject => "FB_ID",
+        PropertyKind::CrtcX => "CRTC_X",
+        PropertyKind::CrtcY => "CRTC_Y",
+        PropertyKind::CrtcWidth => "CRTC_W",
+        PropertyKind::CrtcHeight => "CRTC_H",
+        PropertyKind::SourceX => "SRC_X",
+        PropertyKind::SourceY => "SRC_Y",
+        PropertyKind::SourceWidth => "SRC_W",
+        PropertyKind::SourceHeight => "SRC_H",
+        PropertyKind::GammaLutSize => "GAMMA_LUT_SIZE",
+        PropertyKind::DegammaLutSize => "DEGAMMA_LUT_SIZE",
+        PropertyKind::GammaLut => "GAMMA_LUT",
+        PropertyKind::DegammaLut => "DEGAMMA_LUT",
+        PropertyKind::InputFormats => "IN_FORMATS",
+        PropertyKind::Edid => "EDID",
+    }
+}
+
+pub fn property_enum_name_to_uapi(name: PropertyEnumName) -> &'static str {
+    match name {
+        PropertyEnumName::PowerOn => "On",
+        PropertyEnumName::PowerStandby => "Standby",
+        PropertyEnumName::PowerSuspend => "Suspend",
+        PropertyEnumName::PowerOff => "Off",
+        PropertyEnumName::PlaneOverlay => "Overlay",
+        PropertyEnumName::PlanePrimary => "Primary",
+        PropertyEnumName::PlaneCursor => "Cursor",
+    }
+}
+
+const DRM_MODE_PROP_FLAGS: u32 = DRM_MODE_PROP_PENDING
+    | DRM_MODE_PROP_RANGE
+    | DRM_MODE_PROP_IMMUTABLE
+    | DRM_MODE_PROP_ENUM
+    | DRM_MODE_PROP_BLOB
+    | DRM_MODE_PROP_BITMASK
+    | DRM_MODE_PROP_OBJECT
+    | DRM_MODE_PROP_SIGNED_RANGE
+    | DRM_MODE_PROP_ATOMIC;
+
+const PROPERTY_FLAG_PAIRS: [(PropertyFlags, u32); 9] = [
+    (PropertyFlags::PENDING, DRM_MODE_PROP_PENDING),
+    (PropertyFlags::RANGE, DRM_MODE_PROP_RANGE),
+    (PropertyFlags::IMMUTABLE, DRM_MODE_PROP_IMMUTABLE),
+    (PropertyFlags::ENUM, DRM_MODE_PROP_ENUM),
+    (PropertyFlags::BLOB, DRM_MODE_PROP_BLOB),
+    (PropertyFlags::BITMASK, DRM_MODE_PROP_BITMASK),
+    (PropertyFlags::OBJECT, DRM_MODE_PROP_OBJECT),
+    (PropertyFlags::SIGNED_RANGE, DRM_MODE_PROP_SIGNED_RANGE),
+    (PropertyFlags::ATOMIC, DRM_MODE_PROP_ATOMIC),
+];
+
+pub fn property_flags_to_uapi(flags: PropertyFlags) -> Option<u32> {
+    if flags.raw() & !PropertyFlags::ALL.raw() != 0 {
+        return None;
+    }
+    let mut out = 0;
+    for (neutral, uapi) in PROPERTY_FLAG_PAIRS {
+        if flags.contains(neutral) {
+            out |= uapi;
+        }
+    }
+    Some(out)
+}
+
+#[allow(dead_code)]
+pub fn property_flags_from_uapi(value: u32) -> Option<PropertyFlags> {
+    if value & !DRM_MODE_PROP_FLAGS != 0 {
+        return None;
+    }
+    let mut flags = PropertyFlags::EMPTY;
+    for (neutral, uapi) in PROPERTY_FLAG_PAIRS {
+        if value & uapi != 0 {
+            flags = flags.union(neutral);
+        }
+    }
+    Some(flags)
 }
 
 pub fn object_type_from_uapi(value: u32) -> Option<ObjectType> {
@@ -127,38 +328,6 @@ pub fn object_type_to_uapi(kind: ObjectType) -> Option<u32> {
         ObjectType::Blob => DRM_MODE_OBJECT_BLOB,
         ObjectType::Plane => DRM_MODE_OBJECT_PLANE,
     })
-}
-
-pub fn property_flags_to_uapi(flags: PropertyFlags) -> u32 {
-    let mut out = 0;
-    if flags.contains(PropertyFlags::PENDING) {
-        out |= DRM_MODE_PROP_PENDING;
-    }
-    if flags.contains(PropertyFlags::RANGE) {
-        out |= DRM_MODE_PROP_RANGE;
-    }
-    if flags.contains(PropertyFlags::IMMUTABLE) {
-        out |= DRM_MODE_PROP_IMMUTABLE;
-    }
-    if flags.contains(PropertyFlags::ENUM) {
-        out |= DRM_MODE_PROP_ENUM;
-    }
-    if flags.contains(PropertyFlags::BLOB) {
-        out |= DRM_MODE_PROP_BLOB;
-    }
-    if flags.contains(PropertyFlags::BITMASK) {
-        out |= DRM_MODE_PROP_BITMASK;
-    }
-    if flags.contains(PropertyFlags::OBJECT) {
-        out |= DRM_MODE_PROP_OBJECT;
-    }
-    if flags.contains(PropertyFlags::SIGNED_RANGE) {
-        out |= DRM_MODE_PROP_SIGNED_RANGE;
-    }
-    if flags.contains(PropertyFlags::ATOMIC) {
-        out |= DRM_MODE_PROP_ATOMIC;
-    }
-    out
 }
 
 pub fn connector_type_to_uapi(kind: ConnectorType) -> u32 {
@@ -208,8 +377,8 @@ pub fn connection_to_uapi(state: ConnectionState) -> u32 {
     }
 }
 
-pub fn mode_from_uapi(mode: &DrmModeModeInfo) -> DisplayMode {
-    DisplayMode {
+pub fn mode_from_uapi(mode: &DrmModeModeInfo) -> Option<DisplayMode> {
+    Some(DisplayMode {
         clock: mode.clock,
         hdisplay: mode.hdisplay,
         hsync_start: mode.hsync_start,
@@ -223,9 +392,9 @@ pub fn mode_from_uapi(mode: &DrmModeModeInfo) -> DisplayMode {
         vscan: mode.vscan,
         vrefresh: mode.vrefresh,
         flags: mode.flags,
-        mode_type: ModeType(mode.type_),
+        mode_type: mode_type_from_uapi(mode.type_)?,
         name: mode.name,
-    }
+    })
 }
 
 pub fn mode_to_uapi(mode: &DisplayMode) -> DrmModeModeInfo {
@@ -243,7 +412,7 @@ pub fn mode_to_uapi(mode: &DisplayMode) -> DrmModeModeInfo {
         vscan: mode.vscan,
         vrefresh: mode.vrefresh,
         flags: mode.flags,
-        type_: mode.mode_type.raw(),
+        type_: mode_type_to_uapi(mode.mode_type),
         name: mode.name,
     }
 }
@@ -260,7 +429,7 @@ pub fn decode_mode_info(data: &[u8]) -> Option<DisplayMode> {
         return None;
     }
     let uapi = DrmModeModeInfo::decode(&data[..68]);
-    Some(mode_from_uapi(&uapi))
+    mode_from_uapi(&uapi)
 }
 
 pub fn mode_codec() -> ModeCodec {

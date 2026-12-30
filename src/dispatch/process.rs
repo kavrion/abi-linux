@@ -12,18 +12,22 @@ use kernel_core::mem::Frame;
 #[cfg(test)]
 use crate::kernel_services::process::inherit_priority;
 use crate::kernel_services::process::{
-    Credentials, ProcessExitStatus, Wait4Options, WaitEvent, WaitEventKind, WaitOptions,
-    WaitSelector, nice_for_pid, set_nice_for_pid,
+    Credentials, ExecImage, ExecPolicy, ProcessExitStatus, Wait4Options, WaitEvent, WaitEventKind,
+    WaitOptions, WaitSelector,
 };
 
 use super::decode_pid;
 use super::fs::resolve_user_path;
+use super::fs::{decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow};
 use super::user::{user_cstr, user_slice_mut, user_slice_mut_for, user_string_array};
 use super::{CLONE_THREAD, CLONE_VM, MAX_EXEC_ARGS, MAX_EXEC_ENVP};
 
-mod exec;
+pub(crate) mod exec;
 mod exec_format;
+mod priority;
 mod rlimit;
+
+use priority::{nice_for_pid, set_nice_for_pid};
 #[cfg(test)]
 pub(super) use rlimit::{RLIMIT_NOFILE, RLIMIT_STACK, rlimit_for, store_limit_of_pid};
 pub(super) use rlimit::{limit_of_pid, sys_getrlimit, sys_prlimit64};
@@ -185,8 +189,8 @@ fn priority_permission(
 /// permission rules are enforced per target: the caller's effective UID must
 /// match the target's real or effective UID unless it has `CAP_SYS_NICE`, and
 /// lowering the nice value (raising priority) also requires `CAP_SYS_NICE`.
-/// The stored value is a bounded per-PID side table; scheduler weights still
-/// use nice 0 until the scheduler consumes it.
+/// The stored value is a bounded per-PID neutral priority side table; the
+/// Linux CFS weight hook is installed from the process hook setup.
 pub(super) fn sys_setpriority(which: u64, who: u64, prio: u64) -> i64 {
     if which > PRIO_USER {
         return Errno::EINVAL.as_i64();
@@ -360,31 +364,59 @@ pub(super) fn sys_umask(mask: u64) -> i64 {
     }
 }
 
-/// Recompute capabilities after a successful `execve`.
+/// Compute the post-exec credential transformation and auxv identity for
+/// `image` without committing credentials.
+fn plan_exec_credentials(
+    old: &Credentials,
+    image: &ExecImage,
+    no_new_privs: bool,
+) -> (Credentials, ExecPolicy, exec::auxv::ExecIdentity) {
+    let (credentials, policy, secure) =
+        crate::security_uapi::file_caps::plan_exec_credentials(old, image, no_new_privs);
+    let identity = exec::auxv::ExecIdentity::new(
+        credentials.uid,
+        credentials.euid,
+        credentials.gid,
+        credentials.egid,
+        secure,
+    );
+    (credentials, policy, identity)
+}
+
+/// Recreate the executable metadata view used by the exec service for `path`
+/// under `fs_root`.
 ///
-/// The image is already committed when this runs, so a missing process table
-/// (impossible on the live path, which needs `current_root`) cannot be turned
-/// into an `execve` failure; the refresh is best-effort and the syscall still
-/// reports success.
-fn after_exec_credentials(
-    image: &crate::kernel_services::process::ExecImage,
-) -> crate::kernel_services::process::ExecPolicy {
-    let Ok(mut creds) = crate::kernel_services::process::current_credentials() else {
-        return crate::kernel_services::process::ExecPolicy {
-            privileged: image.has_privilege_markers(),
-        };
+/// At the boot root the initramfs archive is authoritative and the service
+/// reports a default image; inside a chroot the VFS executable metadata comes
+/// from the same opened inode that passed the execute-permission check, so the
+/// auxv identity cannot split from a second path resolution.
+fn auxv_exec_image(fs_root: &str, path: &str) -> ExecImage {
+    if fs_root == "/" {
+        return ExecImage::default();
+    }
+    crate::kernel_services::exec::inspect_vfs_executable(path)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Refresh the pending initial-stack auxv identity when a `#!` script hook
+/// redirects execution to its interpreter.
+pub(super) fn refresh_exec_auxv_for_interpreter(fs_root: &str, interpreter: &str) {
+    let Ok(old) = crate::kernel_services::process::current_credentials() else {
+        return;
     };
-    let policy = crate::kernel_services::process::apply_exec_credentials_current(&mut creds, image);
-    // The store can only fail with `EAGAIN`/`EINVAL`; the process table is
-    // already live and the transformation keeps `ngroups` valid.
-    let _ = crate::kernel_services::process::set_current_credentials(creds);
-    policy
+    let image = auxv_exec_image(fs_root, interpreter);
+    let no_new_privs = crate::kernel_services::process::no_new_privs();
+    let (_, _, identity) = plan_exec_credentials(&old, &image, no_new_privs);
+    exec::auxv::refresh_exec(identity);
 }
 
 /// Install the Linux exec-format hooks (script, image format and auxv) in
 /// the neutral exec service.
 pub(super) fn install_exec_format_hook() {
     exec::install_hooks();
+    crate::dispatch::fs::mount::install_hooks();
 }
 
 /// `execve(path, argv, envp)`: replace the current image from the initramfs.
@@ -409,6 +441,86 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    let root = crate::kernel_services::process::current_fs_root();
+    let logical = crate::kernel_services::vfs::root_relative_global(root.as_str(), &absolute)
+        .unwrap_or_else(|_| absolute.clone());
+    if let Some(target_fd) = crate::kernel_services::fd::parse_proc_fd_path(
+        &logical,
+        crate::kernel_services::process::current_pid(),
+    ) {
+        let slot = crate::kernel_services::process::current_resource_slot()
+            .or_else(crate::kernel_services::process::current_index)
+            .unwrap_or(0);
+        if !crate::kernel_services::fd::fd_is_open(slot, target_fd) {
+            return Errno::EBADF.as_i64();
+        }
+        return match crate::kernel_services::fd::fd_recorded_path(slot, target_fd) {
+            Ok(Some(recorded)) => execve_absolute(&recorded, argv_ptr, envp_ptr),
+            Ok(None) => Errno::ENOENT.as_i64(),
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    execve_absolute(&absolute, argv_ptr, envp_ptr)
+}
+
+/// `execveat(dirfd, path, argv, envp, flags)`.
+///
+/// Supports `AT_EMPTY_PATH` (execute the inode pinned by `dirfd`, used by
+/// systemd's `fexecve` executor) and `AT_SYMLINK_NOFOLLOW`.
+pub(super) fn sys_execveat(
+    dirfd: u64,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    flags: u64,
+) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Errno::EINVAL.as_i64();
+    }
+    if !crate::kernel_services::exec::exec_hooks_registered() {
+        install_exec_format_hook();
+    }
+    let path = match user_cstr(path_ptr, MAX_PATH_LEN) {
+        Ok(path) => path,
+        Err(errno) => return errno.as_i64(),
+    };
+    let absolute = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Errno::ENOENT.as_i64();
+        }
+        let dirfd_i = decode_dirfd(dirfd);
+        let Ok(fd) = u64::try_from(dirfd_i) else {
+            return Errno::EBADF.as_i64();
+        };
+        let slot = crate::kernel_services::process::current_resource_slot()
+            .or_else(crate::kernel_services::process::current_index)
+            .unwrap_or(0);
+        if !crate::kernel_services::fd::fd_is_open(slot, fd) {
+            return Errno::EBADF.as_i64();
+        }
+        match crate::kernel_services::fd::fd_recorded_path(slot, fd) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Errno::ENOENT.as_i64(),
+            Err(error) => return error.as_errno().as_i64(),
+        }
+    } else {
+        let dirfd_i = decode_dirfd(dirfd);
+        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            resolve_dirfd_nofollow(dirfd_i, &path)
+        } else {
+            resolve_dirfd(dirfd_i, &path)
+        };
+        match resolved {
+            Ok(path) => path,
+            Err(errno) => return errno.as_i64(),
+        }
+    };
+    execve_absolute(&absolute, argv_ptr, envp_ptr)
+}
+
+fn execve_absolute(absolute: &str, argv_ptr: u64, envp_ptr: u64) -> i64 {
     let argv = match user_string_array(argv_ptr, MAX_EXEC_ARGS) {
         Ok(argv) => argv,
         Err(errno) => return errno.as_i64(),
@@ -425,16 +537,37 @@ pub(super) fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
     if total > super::MAX_EXEC_TOTAL {
         return Errno::E2BIG.as_i64();
     }
-    match crate::kernel_services::exec::execve_with_meta(&absolute, &argv, &envp) {
+    let credentials_before = crate::kernel_services::process::current_credentials().ok();
+    let no_new_privs = crate::kernel_services::process::no_new_privs();
+    let fs_root = crate::kernel_services::process::current_fs_root();
+    let initial_image = auxv_exec_image(fs_root.as_str(), absolute);
+    let auxv_guard = credentials_before.map(|old| {
+        let (_, _, identity) = plan_exec_credentials(&old, &initial_image, no_new_privs);
+        exec::auxv::begin_exec(identity)
+    });
+    match crate::kernel_services::exec::execve_with_meta(absolute, &argv, &envp) {
         Ok(image) => {
             crate::kernel_services::process::wake_vfork_waiters(
                 crate::kernel_services::process::current_pid(),
             );
-            let policy = after_exec_credentials(&image);
+            let policy = if let Some(old) = credentials_before {
+                let (new_credentials, policy, _) =
+                    plan_exec_credentials(&old, &image, no_new_privs);
+                let _ = crate::kernel_services::process::set_current_credentials(new_credentials);
+                policy
+            } else {
+                ExecPolicy {
+                    privileged: image.has_privilege_markers(),
+                }
+            };
+            drop(auxv_guard);
             super::misc::reset_dumpable_after_exec(policy.privileged);
             0
         }
-        Err(error) => error.as_errno().as_i64(),
+        Err(error) => {
+            drop(auxv_guard);
+            error.as_errno().as_i64()
+        }
     }
 }
 
@@ -457,11 +590,11 @@ pub(super) fn wait_status_writer(root: Frame, status_ptr: u64, status: ProcessEx
         return true;
     }
     let raw = encode_wait_status(status);
-    let Some(buffer) = user_slice_mut_for(root, status_ptr, 4) else {
+    let Some(mut buffer) = user_slice_mut_for(root, status_ptr, 4) else {
         return false;
     };
     buffer.copy_from_slice(&raw.to_le_bytes());
-    true
+    buffer.commit().is_ok()
 }
 
 /// `wait4(pid, status, options, rusage)`: `rusage` is ignored.
@@ -510,7 +643,12 @@ pub(super) fn waitid_siginfo(event: Option<WaitEvent>) -> [u8; WAITID_SIGINFO_SI
         put_i32(&mut bytes, 8, wait_event_code(event.kind));
         put_i32(&mut bytes, 16, event.pid as i32);
         put_i32(&mut bytes, 20, 0);
-        put_i32(&mut bytes, 24, event.status);
+        let status = match event.kind {
+            WaitEventKind::Exited => event.status & 0xff,
+            WaitEventKind::Killed | WaitEventKind::Dumped => event.status & 0x7f,
+            WaitEventKind::Stopped | WaitEventKind::Continued => event.status,
+        };
+        put_i32(&mut bytes, 24, status);
     }
     bytes
 }
@@ -522,11 +660,11 @@ fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
 /// Write one `waitid` result into userspace through the service writer hook.
 pub(super) fn waitid_writer(root: Frame, infop: u64, event: Option<WaitEvent>) -> bool {
     let bytes = waitid_siginfo(event);
-    let Some(buffer) = user_slice_mut_for(root, infop, WAITID_SIGINFO_SIZE) else {
+    let Some(mut buffer) = user_slice_mut_for(root, infop, WAITID_SIGINFO_SIZE) else {
         return false;
     };
     buffer.copy_from_slice(&bytes);
-    true
+    buffer.commit().is_ok()
 }
 
 /// `waitid(idtype, id, infop, options, rusage)`: `rusage` is ignored.
@@ -655,10 +793,13 @@ pub(super) fn sys_sched_getaffinity(pid: u64, len: u64, ptr: u64) -> i64 {
     if len < CPU_AFFINITY_BYTES {
         return Errno::EINVAL.as_i64();
     }
-    let Some(buffer) = user_slice_mut(ptr, CPU_AFFINITY_BYTES) else {
+    let Some(mut buffer) = user_slice_mut(ptr, CPU_AFFINITY_BYTES) else {
         return Errno::EFAULT.as_i64();
     };
     buffer.copy_from_slice(&CPU_AFFINITY_MASK.to_le_bytes());
+    if let Err(error) = buffer.commit() {
+        return Errno::from(error).as_i64();
+    }
     CPU_AFFINITY_BYTES as i64
 }
 
@@ -964,5 +1105,173 @@ mod priority_tests {
         assert_eq!(nice_for_pid(41), 0);
         assert_eq!(dispatch(153, 0, 0, 0, 0, 0, 0), 0);
         reset_priorities();
+    }
+}
+
+#[cfg(test)]
+mod exec_identity_tests {
+    use super::*;
+    use crate::kernel_services::process::CapabilitySets;
+
+    fn unprivileged() -> Credentials {
+        let mut creds = Credentials::root();
+        creds.uid = 1000;
+        creds.euid = 1000;
+        creds.suid = 1000;
+        creds.gid = 2000;
+        creds.egid = 2000;
+        creds.sgid = 2000;
+        creds.fsuid = 1000;
+        creds.fsgid = 2000;
+        creds.caps = CapabilitySets::empty();
+        creds.caps.bounding = CapabilitySets::ALL_KNOWN;
+        creds
+    }
+
+    #[test]
+    fn exec_plan_identity_matches_normal_setuid_and_no_new_privs() {
+        let old = unprivileged();
+        let (next, policy, identity) = plan_exec_credentials(&old, &ExecImage::default(), false);
+        assert_eq!(
+            identity,
+            exec::auxv::ExecIdentity::new(1000, 1000, 2000, 2000, false)
+        );
+        assert_eq!(next.uid, 1000);
+        assert_eq!(next.euid, 1000);
+        assert!(!policy.privileged);
+
+        let setuid = ExecImage {
+            setuid: true,
+            uid: 0,
+            ..ExecImage::default()
+        };
+        let (next, policy, identity) = plan_exec_credentials(&old, &setuid, false);
+        assert_eq!(
+            identity,
+            exec::auxv::ExecIdentity::new(1000, 0, 2000, 2000, true)
+        );
+        assert_eq!(next.euid, 0);
+        assert!(policy.privileged);
+
+        let (_, _, identity) = plan_exec_credentials(&old, &setuid, true);
+        assert_eq!(
+            identity,
+            exec::auxv::ExecIdentity::new(1000, 1000, 2000, 2000, false)
+        );
+    }
+
+    #[test]
+    fn inspect_vfs_executable_reports_file_capability_from_opened_inode() {
+        use crate::kernel_services::fs::vfs::File;
+        use abi_linux::caps::CAP_CHOWN;
+        use abi_linux::flags::OpenFlags;
+        use abi_linux::types::Mode;
+
+        let _vfs_lock = crate::kernel_services::vfs::TEST_LOCK.lock();
+        crate::dispatch::install_kernel_hooks();
+        crate::kernel_services::vfs::init().unwrap();
+        let path = "/exec-inspect-cap";
+        let _ = crate::kernel_services::vfs::unlink(path);
+        let mut file = crate::kernel_services::vfs::open_file(
+            path,
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            Mode::new(0o755),
+        )
+        .unwrap();
+        assert_eq!(file.write(b"\x7fELF").unwrap(), 4);
+        let inode = file.inode_ref().clone();
+        drop(file);
+        let capability = crate::security_uapi::file_caps::FileCapability {
+            permitted: 1u64 << CAP_CHOWN,
+            inheritable: 0,
+            effective: true,
+            revision: 2,
+            rootid: 0,
+        };
+        let value = capability.encode_v2();
+        crate::kernel_services::vfs::store_managed_xattr(
+            inode.as_ref(),
+            Some(path),
+            crate::security_uapi::file_caps::SECURITY_CAPABILITY,
+            &value,
+            0,
+        )
+        .unwrap();
+
+        let image = crate::kernel_services::exec::inspect_vfs_executable(path)
+            .unwrap()
+            .expect("regular VFS executable");
+        let privilege = image.file_privilege.expect("file capability payload");
+        assert_eq!(privilege.data, value);
+        assert!(!image.setuid);
+        assert!(!image.setgid);
+
+        // Execute permission is checked on the inspected inode.
+        crate::kernel_services::vfs::chmod(path, Mode::new(0o644)).unwrap();
+        assert_eq!(
+            crate::kernel_services::exec::inspect_vfs_executable(path),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let _ = crate::kernel_services::vfs::unlink(path);
+    }
+}
+
+#[cfg(test)]
+mod wait_status_tests {
+    use super::*;
+
+    #[test]
+    fn wire_wait_status_truncates_codes_and_signals() {
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Exited { code: 0x1ff }),
+            0xff << 8
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Exited { code: -1 }),
+            0xff << 8
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Signaled {
+                signal: 0x1ff,
+                core: false,
+            }),
+            0x7f
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Signaled {
+                signal: 0x1ff,
+                core: true,
+            }),
+            0xff
+        );
+        assert_eq!(
+            encode_wait_status(ProcessExitStatus::Stopped { signal: 0x1ff }),
+            (0xff << 8) | 0x7f
+        );
+    }
+
+    #[test]
+    fn waitid_siginfo_truncates_codes_and_signals_per_event_kind() {
+        let exited = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Exited,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(exited[24..28].try_into().unwrap()), 0xff);
+
+        let killed = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Killed,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(killed[24..28].try_into().unwrap()), 0x7f);
+
+        let dumped = waitid_siginfo(Some(WaitEvent {
+            pid: 1,
+            kind: WaitEventKind::Dumped,
+            status: 0x1ff,
+        }));
+        assert_eq!(i32::from_le_bytes(dumped[24..28].try_into().unwrap()), 0x7f);
     }
 }

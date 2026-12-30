@@ -12,8 +12,71 @@ use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::user_page_present;
 use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 
-use crate::kernel_services::process::Vma;
+use crate::kernel_services::process::{MapFlags, Protection, RemapFlags, Vma};
 use crate::kernel_services::user::USER_STACK_BOTTOM;
+
+/// Linux x86_64 protection bits.
+const LINUX_PROT_READ: u64 = 0x1;
+const LINUX_PROT_WRITE: u64 = 0x2;
+const LINUX_PROT_EXEC: u64 = 0x4;
+const LINUX_PROT_BITS: u64 = LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC;
+
+/// Linux x86_64 `mmap` flags understood by the neutral mapping service.
+const LINUX_MAP_SHARED: u64 = 0x01;
+const LINUX_MAP_PRIVATE: u64 = 0x02;
+const LINUX_MAP_FIXED: u64 = 0x10;
+const LINUX_MAP_ANONYMOUS: u64 = 0x20;
+
+/// Linux x86_64 `mremap` flags.
+const LINUX_MREMAP_MAYMOVE: u64 = 1;
+const LINUX_MREMAP_FIXED: u64 = 2;
+const LINUX_MREMAP_DONTUNMAP: u64 = 4;
+const LINUX_MREMAP_FLAGS: u64 = LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_FIXED | LINUX_MREMAP_DONTUNMAP;
+
+fn decode_protection(raw: u64) -> Result<Protection, Errno> {
+    if raw & !LINUX_PROT_BITS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut protection = Protection::NONE;
+    if raw & LINUX_PROT_READ != 0 {
+        protection = protection.union(Protection::READ);
+    }
+    if raw & LINUX_PROT_WRITE != 0 {
+        protection = protection.union(Protection::WRITE);
+    }
+    if raw & LINUX_PROT_EXEC != 0 {
+        protection = protection.union(Protection::EXEC);
+    }
+    debug_assert_eq!(raw, u64::from(protection.bits()));
+    Ok(protection)
+}
+
+fn decode_map_flags(raw: u64) -> Result<MapFlags, Errno> {
+    // Linux ignores unrecognized mmap flag bits for the classic MAP_SHARED /
+    // MAP_PRIVATE forms; only the decoded semantic flags reach the service.
+    let flags = MapFlags {
+        anonymous: raw & LINUX_MAP_ANONYMOUS != 0,
+        shared: raw & LINUX_MAP_SHARED != 0,
+        private: raw & LINUX_MAP_PRIVATE != 0,
+        fixed: raw & LINUX_MAP_FIXED != 0,
+        lazy: true,
+    };
+    flags.validate().map_err(|_| Errno::EINVAL)?;
+    Ok(flags)
+}
+
+fn decode_remap_flags(raw: u64) -> Result<RemapFlags, Errno> {
+    if raw & !LINUX_MREMAP_FLAGS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let flags = RemapFlags {
+        may_move: raw & LINUX_MREMAP_MAYMOVE != 0,
+        fixed: raw & LINUX_MREMAP_FIXED != 0,
+        dont_unmap: raw & LINUX_MREMAP_DONTUNMAP != 0,
+    };
+    flags.validate().map_err(|_| Errno::EINVAL)?;
+    Ok(flags)
+}
 
 /// `brk(addr)`: report or move the current program break.
 ///
@@ -44,6 +107,14 @@ pub(super) fn sys_mmap(
     fd: u64,
     offset: u64,
 ) -> i64 {
+    let protection = match decode_protection(protection) {
+        Ok(protection) => protection,
+        Err(error) => return error.as_i64(),
+    };
+    let flags = match decode_map_flags(flags) {
+        Ok(flags) => flags,
+        Err(error) => return error.as_i64(),
+    };
     match crate::kernel_services::process::mmap(
         address, length, protection, flags, fd as i64, offset,
     ) {
@@ -66,6 +137,10 @@ pub(super) fn sys_mremap(
     flags: u64,
     new_address: u64,
 ) -> i64 {
+    let flags = match decode_remap_flags(flags) {
+        Ok(flags) => flags,
+        Err(error) => return error.as_i64(),
+    };
     match crate::kernel_services::process::VmaTable::mremap(
         old_address,
         old_size,
@@ -165,7 +240,7 @@ pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
     let Some(root) = crate::kernel_services::process::current_root() else {
         return Errno::EFAULT.as_i64();
     };
-    let Some(buffer) = super::user::user_slice_mut(vec, pages) else {
+    let Some(mut buffer) = super::user::user_slice_mut(vec, pages) else {
         return Errno::EFAULT.as_i64();
     };
     let mapping_slot = crate::kernel_services::process::current_resource_slot()
@@ -181,7 +256,7 @@ pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
         })
         .unwrap_or_default();
     let mut page = address;
-    for slot in buffer.iter_mut() {
+    for slot in buffer.as_mut_slice() {
         let present = user_page_present(&IdentityPageMemory, root, page);
         let mapped = present
             || ranges
@@ -196,6 +271,9 @@ pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
         *slot = u8::from(present);
         page = page.saturating_add(PAGE_SIZE as u64);
     }
+    if let Err(error) = buffer.commit() {
+        return error.as_errno().as_i64();
+    }
     0
 }
 
@@ -207,6 +285,10 @@ pub(super) fn sys_mincore(address: u64, length: u64, vec: u64) -> i64 {
 /// file and device VMAs reject it with `EINVAL`. An uncovered range is
 /// reported as `ENOMEM`, matching Linux.
 pub(super) fn sys_mprotect(address: u64, length: u64, protection: u64) -> i64 {
+    let protection = match decode_protection(protection) {
+        Ok(protection) => protection,
+        Err(error) => return error.as_i64(),
+    };
     match crate::kernel_services::process::mprotect(address, length, protection) {
         Ok(()) => 0,
         Err(KernelError::NotFound) => Errno::ENOMEM.as_i64(),
@@ -320,6 +402,57 @@ mod tests {
     }
 
     #[test]
+    fn linux_protection_translation_rejects_unknown_bits() {
+        assert_eq!(decode_protection(0), Ok(Protection::NONE));
+        assert_eq!(decode_protection(1), Ok(Protection::READ));
+        assert_eq!(decode_protection(2), Ok(Protection::WRITE));
+        assert_eq!(decode_protection(4), Ok(Protection::EXEC));
+        assert_eq!(decode_protection(1 | 2 | 4), Ok(Protection::ALL));
+        assert_eq!(decode_protection(8), Err(Errno::EINVAL));
+        assert_eq!(decode_protection(0x100), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn mapping_permission_errors_map_to_linux_eacces_and_ebadf() {
+        assert_eq!(KernelError::PermissionDenied.as_errno(), Errno::EACCES);
+        assert_eq!(KernelError::BadHandle.as_errno(), Errno::EBADF);
+    }
+
+    #[test]
+    fn linux_map_flags_translation_decodes_semantics_and_preserves_extra_bits() {
+        let flags = decode_map_flags(0x02 | 0x20).unwrap();
+        assert!(flags.anonymous && flags.private && !flags.shared && !flags.fixed);
+        let fixed = decode_map_flags(0x02 | 0x20 | 0x10).unwrap();
+        assert!(fixed.fixed);
+        // Unrecognized mmap flag bits stay ignored, matching the previous
+        // service pass-through behavior.
+        assert_eq!(decode_map_flags(0x02 | 0x20 | 0x1000).unwrap(), flags);
+        assert_eq!(decode_map_flags(0), Err(Errno::EINVAL));
+        assert_eq!(decode_map_flags(0x01 | 0x02), Err(Errno::EINVAL));
+        assert_eq!(decode_map_flags(0x01 | 0x20), Err(Errno::EINVAL));
+        let shared = decode_map_flags(0x01).unwrap();
+        assert!(shared.shared && !shared.private && !shared.anonymous);
+    }
+
+    #[test]
+    fn linux_remap_flags_translation_validates_combinations() {
+        assert_eq!(decode_remap_flags(0), Ok(RemapFlags::NONE));
+        assert_eq!(decode_remap_flags(1), Ok(RemapFlags::MAY_MOVE));
+        assert_eq!(
+            decode_remap_flags(1 | 2),
+            Ok(RemapFlags::MAY_MOVE | RemapFlags::FIXED)
+        );
+        assert_eq!(
+            decode_remap_flags(1 | 4),
+            Ok(RemapFlags::MAY_MOVE | RemapFlags::DONT_UNMAP)
+        );
+        assert_eq!(decode_remap_flags(2), Err(Errno::EINVAL));
+        assert_eq!(decode_remap_flags(4), Err(Errno::EINVAL));
+        assert_eq!(decode_remap_flags(1 | 2 | 4), Err(Errno::EINVAL));
+        assert_eq!(decode_remap_flags(8), Err(Errno::EINVAL));
+    }
+
+    #[test]
     fn large_synthetic_pie_elf_beyond_64_mib_plans_in_the_high_window() {
         use kernel_libs::elf::{
             EHDR_SIZE, ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN, EV_CURRENT, PF_R, PF_X,
@@ -351,8 +484,9 @@ mod tests {
         image[ph + 48..ph + 56].copy_from_slice(&(PAGE).to_le_bytes());
 
         let header = kernel_libs::elf::Elf64Header::parse(&image).expect("ELF header");
-        let plan =
-            crate::kernel_services::dynamic::plan_main(&header, &image).expect("high PIE plan");
+        let info = crate::dispatch::process::exec::linux_elf::image_info_from_elf(&header, &image)
+            .expect("ELF image info");
+        let plan = crate::kernel_services::dynamic::plan_main_image(&info).expect("high PIE plan");
         assert!(plan.high);
         assert_eq!(plan.bias, crate::kernel_services::user::USER_HIGH_MAIN_BASE);
         assert!(plan.entry >= crate::kernel_services::user::USER_HIGH_MAIN_BASE);

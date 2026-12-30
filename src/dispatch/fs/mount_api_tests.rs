@@ -317,3 +317,171 @@ fn new_mount_api_probes_report_honest_errors() {
         Errno::EINVAL.as_i64()
     );
 }
+
+fn write_page_bytes(page: u64, offset: usize, bytes: &[u8]) {
+    // SAFETY: callers map the scratch page and keep offset inside it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (page + offset as u64) as *mut u8,
+            bytes.len(),
+        );
+    }
+}
+
+#[test]
+fn path_based_move_mount_requires_cap_sys_admin() {
+    use crate::kernel_services::process::test_support;
+    use crate::kernel_services::process::{CapabilitySets, Credentials};
+    use kernel_core::task::TaskState;
+
+    let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
+    let _table = test_support::TABLE_TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    test_support::clear();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::set_current(0);
+    test_support::set_credentials(0, Credentials::root());
+    setup();
+    let _ = crate::kernel_services::vfs::umount("/tmp/move-src");
+    let _ = crate::kernel_services::vfs::umount("/tmp/move-dst");
+    let _ = crate::kernel_services::vfs::rmdir("/tmp/move-src");
+    let _ = crate::kernel_services::vfs::rmdir("/tmp/move-dst");
+    crate::kernel_services::vfs::mkdir("/tmp/move-src", Mode::new(0o755)).unwrap();
+    crate::kernel_services::vfs::mkdir("/tmp/move-dst", Mode::new(0o755)).unwrap();
+    crate::kernel_services::vfs::mount("/tmp/move-src", "tmpfs", "tmpfs", 0).unwrap();
+
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+    // SAFETY: test-only fixed anonymous mapping in the low user window.
+    let page = unsafe {
+        mmap(
+            0x0091_0000 as *mut c_void,
+            0x1000,
+            1 | 2,
+            0x02 | 0x20 | 0x10_0000,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(page as isize, -1);
+    let page = page as u64;
+    write_page_bytes(page, 0, b"/tmp/move-src\0");
+    write_page_bytes(page, 0x40, b"/tmp/move-dst\0");
+    let at_fdcwd = abi_linux::types::at::FDCWD as i64 as u64;
+
+    let mut unprivileged = Credentials::root();
+    unprivileged.uid = 1000;
+    unprivileged.euid = 1000;
+    unprivileged.suid = 1000;
+    unprivileged.gid = 1000;
+    unprivileged.egid = 1000;
+    unprivileged.sgid = 1000;
+    unprivileged.fsuid = 1000;
+    unprivileged.fsgid = 1000;
+    unprivileged.caps = CapabilitySets::empty();
+    unprivileged.caps.bounding = CapabilitySets::ALL_KNOWN;
+    test_support::set_credentials(0, unprivileged);
+    assert_eq!(
+        dispatch(nr::MOVE_MOUNT, at_fdcwd, page, at_fdcwd, page + 0x40, 0, 0,),
+        Errno::EPERM.as_i64()
+    );
+    let mounts = crate::kernel_services::vfs::mount_table();
+    assert!(mounts.iter().any(|mount| mount.target() == "/tmp/move-src"));
+    assert!(!mounts.iter().any(|mount| mount.target() == "/tmp/move-dst"));
+
+    let mut privileged = unprivileged;
+    privileged.caps.effective = 1u64 << kavrion_abi::caps::SYS_ADMIN;
+    privileged.caps.permitted = privileged.caps.effective;
+    test_support::set_credentials(0, privileged);
+    assert_eq!(
+        dispatch(nr::MOVE_MOUNT, at_fdcwd, page, at_fdcwd, page + 0x40, 0, 0,),
+        0
+    );
+    assert!(
+        crate::kernel_services::vfs::mount_table()
+            .iter()
+            .any(|mount| mount.target() == "/tmp/move-dst")
+    );
+    test_support::set_credentials(0, Credentials::root());
+    crate::kernel_services::vfs::umount("/tmp/move-dst").unwrap();
+    let _ = crate::kernel_services::vfs::rmdir("/tmp/move-src");
+    let _ = crate::kernel_services::vfs::rmdir("/tmp/move-dst");
+    // SAFETY: `page` was mapped at the top of this test.
+    let _ = unsafe { munmap(page as *mut c_void, 0x1000) };
+    test_support::clear();
+    cleanup();
+}
+
+#[test]
+fn fsmount_carries_the_real_filesystem_name() {
+    let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    setup();
+    let _ = crate::kernel_services::vfs::umount("/mnt");
+    let proc_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "proc", false).unwrap();
+    crate::kernel_services::fd::fd_fsconfig(SLOT, proc_fd, FsConfigCommand::Create).unwrap();
+    let mfd = crate::kernel_services::fd::fd_fsmount(SLOT, proc_fd, false, 0).unwrap();
+    crate::kernel_services::fd::fd_move_mount_to(SLOT, mfd, "/mnt").unwrap();
+    let mount = crate::kernel_services::vfs::mount_table()
+        .into_iter()
+        .find(|mount| mount.target() == "/mnt")
+        .expect("proc context mounted at /mnt");
+    assert_eq!(mount.fs_name(), "proc");
+    crate::kernel_services::vfs::umount("/mnt").unwrap();
+    crate::kernel_services::fd::fd_close(SLOT, mfd).unwrap();
+    crate::kernel_services::fd::fd_close(SLOT, proc_fd).unwrap();
+    cleanup();
+}
+
+#[test]
+fn linux_fs_context_hook_realizes_proc_and_sysfs_contexts() {
+    let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
+    crate::dispatch::install_kernel_hooks();
+    setup();
+    let proc_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "proc", false).unwrap();
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(
+            SLOT,
+            proc_fd,
+            FsConfigCommand::SetString {
+                key: "hidepid",
+                value: "invisible",
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(
+            SLOT,
+            proc_fd,
+            FsConfigCommand::SetString {
+                key: "hidepid",
+                value: "bogus",
+            }
+        ),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(SLOT, proc_fd, FsConfigCommand::Create),
+        Ok(())
+    );
+    let sysfs_fd = crate::kernel_services::fd::fd_fsopen(SLOT, "sysfs", false).unwrap();
+    assert_eq!(
+        crate::kernel_services::fd::fd_fsconfig(SLOT, sysfs_fd, FsConfigCommand::Create),
+        Ok(())
+    );
+    crate::kernel_services::fd::fd_close(SLOT, proc_fd).unwrap();
+    crate::kernel_services::fd::fd_close(SLOT, sysfs_fd).unwrap();
+    cleanup();
+}

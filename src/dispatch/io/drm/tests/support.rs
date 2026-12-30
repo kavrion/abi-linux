@@ -13,7 +13,7 @@ use crate::kernel_services::drm::backend::DrmBackend;
 use crate::kernel_services::drm::file::DrmFile;
 pub use crate::kernel_services::gfx_api::drm::{
     ClientCapability, DRIVER_NAME, KmsMode, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID,
-    MOCK_ENCODER_ID, MOCK_MAGIC, SetCrtcRequest,
+    MOCK_ENCODER_ID, SetCrtcRequest,
 };
 use kernel_core::{KernelError, KernelResult};
 
@@ -142,8 +142,9 @@ pub fn add_fb2(file: &DrmFile, dumb: &DumbBuffer) -> u32 {
 
 pub fn create_mode_blob(file: &DrmFile, mode: &DrmModeModeInfo) -> u32 {
     let mut user = FakeUser::new();
-    let bytes =
-        super::super::convert::encode_mode_info(&super::super::convert::mode_from_uapi(mode));
+    let bytes = super::super::convert::encode_mode_info(
+        &super::super::convert::mode_from_uapi(mode).unwrap(),
+    );
     user.write_bytes(1024, &bytes);
     let data = user.ptr(1024);
     user.write_struct(

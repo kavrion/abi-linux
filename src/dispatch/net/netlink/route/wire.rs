@@ -18,6 +18,7 @@ use crate::dispatch::net::netlink_uapi::{
 };
 
 use super::super::wire::{NlAttrHeader, NlMsgFlags, NlMsgHeader};
+use super::linux::{family_to_wire, link_flags_to_wire, scope_to_wire};
 
 /// `struct ifinfomsg` (16 bytes, little-endian on the wire).
 #[repr(C)]
@@ -221,15 +222,19 @@ pub(crate) fn push_link_message(
     let ifi = IfInfoMsg {
         family: AF_UNSPEC,
         pad: 0,
-        link_type: link.link_type,
+        link_type: super::linux::device_type_to_wire(link.link_type),
         index: link.ifindex,
-        flags: link.flags,
-        change: link.change,
+        flags: link_flags_to_wire(link.flags),
+        change: link_flags_to_wire(link.change),
     };
     payload.extend_from_slice(&ifi.to_bytes());
     push_string_attr(&mut payload, IFLA_IFNAME, &link.name);
     push_u32_attr(&mut payload, IFLA_TXQLEN, link.txqlen);
-    push_u8_attr(&mut payload, IFLA_OPERSTATE, link.operstate);
+    push_u8_attr(
+        &mut payload,
+        IFLA_OPERSTATE,
+        super::linux::operstate_to_wire(link.operstate),
+    );
     push_u32_attr(&mut payload, IFLA_MTU, link.mtu);
     push_attr(&mut payload, IFLA_ADDRESS, &link.address.octets());
     push_string_attr(&mut payload, IFLA_IFALIAS, &link.alias);
@@ -253,10 +258,10 @@ pub(crate) fn push_addr_message(
 ) {
     let mut payload = Vec::new();
     let ifa = IfAddrMsg {
-        family: addr.address.family(),
+        family: family_to_wire(addr.address.family()),
         prefix_len: addr.prefix_len,
         flags: addr.flags,
-        scope: addr.scope,
+        scope: scope_to_wire(addr.scope),
         index: addr.ifindex,
     };
     payload.extend_from_slice(&ifa.to_bytes());

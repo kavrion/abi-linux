@@ -401,12 +401,14 @@ pub(super) fn semctl(
                 return Ok(0);
             }
             let bytes = values.len().checked_mul(2).ok_or(KernelError::Overflow)?;
-            let Some(buffer) = user_slice_mut(arg, bytes) else {
+            let Some(mut buffer) = user_slice_mut(arg, bytes) else {
                 return Err(KernelError::Fault);
             };
             for (index, value) in values.into_iter().enumerate() {
-                buffer[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                buffer.as_mut_slice()[index * 2..index * 2 + 2]
+                    .copy_from_slice(&value.to_le_bytes());
             }
+            buffer.commit()?;
             Ok(0)
         }
         SETALL => {

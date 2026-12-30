@@ -107,6 +107,23 @@ fn mmap_validates_length_flags_and_the_process_table() {
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_SHARED | MAP_ANONYMOUS, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // Unknown protection bits and conflicting sharing flags are rejected.
+    assert_eq!(
+        dispatch(nr::MMAP, 0, 0x1000, 0o10, private_anon, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::MMAP,
+            0,
+            0x1000,
+            0o3,
+            MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
     // A file mapping needs a live process table to resolve fd 0.
     assert_eq!(
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_PRIVATE, 0, 0),
@@ -134,6 +151,10 @@ fn munmap_and_mprotect_validate_ranges_without_a_process_table() {
     assert_eq!(dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::MPROTECT, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0x8, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
 }
@@ -728,6 +749,18 @@ fn execve_rejects_invalid_paths_before_touching_the_kernel() {
     );
     assert_eq!(
         dispatch(nr::EXECVE, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn execveat_rejects_unknown_flags_and_bad_paths() {
+    assert_eq!(
+        dispatch(nr::EXECVEAT, 0, 0, 0, 0, 1, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EXECVEAT, 0, USER_LIMIT, 0, 0, 0, 0),
         Errno::EFAULT.as_i64()
     );
 }
@@ -1410,6 +1443,10 @@ fn mkdirat_resolves_relative_names_through_o_path_directory_fds() {
     crate::kernel_services::vfs::close(tmp).unwrap();
 
     // The same descriptor path systemd uses against the unified hierarchy.
+    crate::dispatch::install_kernel_hooks();
+    for directory in ["/sys", "/sys/fs", "/sys/fs/cgroup"] {
+        let _ = crate::kernel_services::vfs::mkdir(directory, Mode::new(0o755));
+    }
     crate::kernel_services::vfs::mount("/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
     let cgroup = crate::kernel_services::vfs::open(
         "/sys/fs/cgroup",
@@ -1502,6 +1539,32 @@ fn metadata_syscalls_reject_invalid_user_pointers() {
         dispatch(nr::FACCESSAT, 0, 0, 0, 0, 0, 0),
         Errno::EFAULT.as_i64()
     );
+}
+
+#[test]
+fn faccessat2_validates_flags_before_reading_the_path() {
+    let at_fdcwd = at::FDCWD as i64 as u64;
+    const AT_EACCESS: u64 = 0x200;
+    const AT_SYMLINK_NOFOLLOW: u64 = at::SYMLINK_NOFOLLOW as u32 as u64;
+    const AT_EMPTY_PATH: u64 = at::EMPTY_PATH as u32 as u64;
+    assert_eq!(
+        dispatch(nr::FACCESSAT2, at_fdcwd, 0, 0, 0x400, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Accepted flag combinations reach the path copy and fault on a null
+    // pointer, proving AT_EACCESS and the lookup flags are not rejected.
+    for flags in [
+        0,
+        AT_EACCESS,
+        AT_SYMLINK_NOFOLLOW,
+        AT_EMPTY_PATH,
+        AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
+    ] {
+        assert_eq!(
+            dispatch(nr::FACCESSAT2, at_fdcwd, 0, 0, flags, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
 }
 
 #[test]
@@ -2230,6 +2293,21 @@ fn epoll_syscalls_validate_flags_operations_and_buffers() {
 }
 
 #[test]
+fn compat_install_sets_linux_epoll_limit() {
+    crate::dispatch::install_kernel_hooks();
+    assert_eq!(super::LINUX_EPOLL_LIMIT, 1024);
+    assert_eq!(crate::kernel_services::fd::epoll_limit(), 1024);
+    assert_eq!(
+        crate::kernel_services::fd::validate_epoll_count(1024),
+        Ok(())
+    );
+    assert_eq!(
+        crate::kernel_services::fd::validate_epoll_count(1025),
+        Err(KernelError::InvalidArgument)
+    );
+}
+
+#[test]
 fn poll_validates_count_and_pointer() {
     assert_eq!(dispatch(nr::POLL, 0, 0, 0, 0, 0, 0), 0);
     assert_eq!(
@@ -2663,10 +2741,11 @@ fn mknod_syscalls_are_dispatched_and_create_fifos() {
     crate::kernel_services::vfs::unlink(path).unwrap();
 
     // Los nodos de dispositivo se materializan con sus números `rdev`.
-    crate::kernel_services::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), 0x103).unwrap();
+    let device_id = crate::kernel_services::fs::vfs::device_number(1, 3);
+    crate::kernel_services::vfs::mknod(path, Mode::new(S_IFCHR | 0o600), device_id).unwrap();
     let device = crate::kernel_services::vfs::stat_path(path).unwrap();
     assert_eq!(device.mode & S_IFMT, S_IFCHR);
-    assert_eq!(device.rdev, 0x103);
+    assert_eq!(device.rdev, device_id);
     crate::kernel_services::vfs::unlink(path).unwrap();
     setup_vfs();
 }
@@ -3023,9 +3102,7 @@ fn eventfd_syscalls_validate_flags_and_install_descriptors() {
     let sem = dispatch(
         nr::EVENTFD2,
         2,
-        crate::kernel_services::fd::EFD_SEMAPHORE
-            | crate::kernel_services::fd::EFD_NONBLOCK
-            | crate::kernel_services::fd::EFD_CLOEXEC,
+        0x0000_0001 | 0x0000_0800 | 0x0008_0000,
         0,
         0,
         0,
@@ -3151,9 +3228,12 @@ fn statfs_and_fstatfs_validate_descriptors_and_pointers() {
 
     let (read_fd, write_fd) = crate::kernel_services::fd::fd_pipe(0, false, false).unwrap();
     let epfd = crate::kernel_services::fd::fd_epoll_create(0, false).unwrap();
-    let event_fd =
-        crate::kernel_services::fd::fd_eventfd(0, 0, crate::kernel_services::fd::EFD_NONBLOCK)
-            .unwrap();
+    let event_fd = crate::kernel_services::fd::fd_eventfd(
+        0,
+        0,
+        crate::kernel_services::fd::EventfdFlags::new(false, true, false),
+    )
+    .unwrap();
     let signal_fd = crate::kernel_services::fd::fd_signalfd(0, 1 << 9, true, false).unwrap();
     let timer_fd = crate::kernel_services::fd::fd_timerfd_create(
         0,
@@ -3868,6 +3948,9 @@ fn inotify_init_and_watch_dispatch_validate_flags() {
 fn sysfs_dev_link_o_path_nofollow_stays_a_symlink() {
     let _guard = crate::kernel_services::vfs::TEST_LOCK.lock();
     setup_vfs();
+    crate::dispatch::install_kernel_hooks();
+    crate::linux_views::sysfs::install();
+    let _ = crate::kernel_services::vfs::mkdir("/sys", Mode::new(0o755));
     crate::kernel_services::vfs::mount("/sys", "sysfs", "sysfs", 0).unwrap();
     let fd = crate::kernel_services::vfs::open(
         "/sys/dev/char/226:0",

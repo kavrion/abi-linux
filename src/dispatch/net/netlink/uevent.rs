@@ -29,12 +29,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::kernel_services::fs::devfs;
-use crate::kernel_services::fs::sysfs::{
-    NetDeviceInfo, Uevent, set_net_devices_hook, set_uevent_hook,
-};
-use crate::kernel_services::net::{
-    DeviceType, LinkFlags, OperState, interface_name, route_snapshot,
-};
+use crate::kernel_services::fs::sysfs::{Uevent, set_net_devices_hook, set_uevent_hook};
+use crate::kernel_services::net::{interface_name, sysfs_net_devices};
 use crate::kernel_services::net_api::netlink::{
     MessageProtocol, MessageSocket as RawNetlinkSocket, set_bind_hook,
 };
@@ -280,7 +276,7 @@ pub(super) fn push_snapshot(socket: &RawNetlinkSocket) {
 /// Format one validated sysfs synthetic uevent as a raw kernel event protocol
 /// payload (no `nlmsghdr`; each property is NUL-terminated).
 fn format_sysfs_uevent(event: &Uevent<'_>) -> Vec<u8> {
-    let action = event.action.as_str();
+    let action = crate::linux_views::sysfs::action_name(event.action);
     let mut message = Vec::with_capacity(160);
     message.extend_from_slice(action.as_bytes());
     message.push(b'@');
@@ -319,67 +315,6 @@ fn on_sysfs_uevent(event: &Uevent<'_>) {
     }
 }
 
-/// Format a MAC address as lowercase colon-separated octets.
-fn format_address(address: crate::kernel_services::net_api::MacAddr) -> String {
-    let octets = address.octets();
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
-    )
-}
-
-/// Sysfs `operstate` attribute text for a neutral link operational state.
-fn operstate_name(state: OperState) -> &'static str {
-    match state {
-        OperState::NotPresent => "notpresent",
-        OperState::Down => "down",
-        OperState::LowerLayerDown => "lowerlayerdown",
-        OperState::Testing => "testing",
-        OperState::Dormant => "dormant",
-        OperState::Up => "up",
-        OperState::Unknown => "unknown",
-    }
-}
-
-/// Sysfs `type` attribute (ARPHRD number) for a neutral device type.
-fn device_type_number(device_type: DeviceType) -> u32 {
-    match device_type {
-        DeviceType::Ethernet => 1,
-        DeviceType::Loopback => 772,
-        DeviceType::Other(value) => u32::from(value),
-    }
-}
-
-/// Live network-interface inventory served to `/sys/class/net/<iface>`.
-///
-/// Reads the route protocol snapshot provider, so the sysfs attributes agree
-/// with `ip link` and udev's `net_id` builtin without duplicating stack state
-/// in `kernel-fs`.
-fn sysfs_net_devices() -> Vec<NetDeviceInfo> {
-    let snapshot = route_snapshot();
-    snapshot
-        .links
-        .into_iter()
-        .map(|link| {
-            let address = format_address(link.address);
-            let arp_type = device_type_number(link.link_type);
-            let mut info = NetDeviceInfo::new(&link.name, link.ifindex, arp_type, address.as_str());
-            info.iflink = link.ifindex;
-            info.addr_len = 6;
-            info.flags = link.flags.bits();
-            info.mtu = link.mtu;
-            info.operstate = String::from(operstate_name(link.operstate));
-            info.carrier = u8::from(
-                link.flags.contains(LinkFlags::RUNNING) || link.operstate == OperState::Up,
-            );
-            if link.link_type != DeviceType::Loopback {
-                info.speed = Some(10_000);
-            }
-            info
-        })
-        .collect()
-}
-
 /// Bind observer: replay the device inventory when a socket joins the kernel
 /// event group.
 fn on_bind(socket: &RawNetlinkSocket, groups: u32) {
@@ -401,6 +336,7 @@ pub(super) fn install_hooks() {
 /// Compatibility initializer used by the module tests.
 #[cfg(test)]
 pub(super) fn init() {
+    crate::linux_views::devfs::install_catalog();
     super::install();
 }
 
@@ -510,6 +446,7 @@ mod tests {
 
     #[test]
     fn uevent_live_snapshot_contains_tty_s0() {
+        crate::linux_views::devfs::install_catalog();
         let messages = snapshot_messages(&live_inventory());
         let tty = find(&messages, "DEVPATH=/devices/virtual/tty/ttyS0\0");
         assert_eq!(property(tty, "DEVNAME"), b"ttyS0");
@@ -517,6 +454,7 @@ mod tests {
 
     #[test]
     fn uevent_live_snapshot_replays_tty0() {
+        crate::linux_views::devfs::install_catalog();
         let messages = snapshot_messages(&live_inventory());
         let tty = find(&messages, "DEVPATH=/devices/virtual/tty/tty0\0");
         assert_eq!(first_token(tty), b"add@/devices/virtual/tty/tty0");

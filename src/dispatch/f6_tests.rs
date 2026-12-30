@@ -16,7 +16,7 @@ use crate::kernel_services::fd::{
     fd_close, fd_close_all, fd_init, fd_lseek, fd_pipe, fd_pread, fd_read, fd_write,
 };
 use crate::kernel_services::process::test_support;
-use crate::kernel_services::process::{Vma, VmaKind, VmaTable, with_table};
+use crate::kernel_services::process::{Protection, RemapFlags, Vma, VmaKind, VmaTable, with_table};
 
 const SLOT: usize = 0;
 
@@ -353,7 +353,7 @@ fn mremap_dispatch_validates_arguments() {
         Errno::EAGAIN.as_i64()
     );
     assert_eq!(
-        VmaTable::mremap_validate_for_test(base, page, page, MAYMOVE, 0),
+        VmaTable::mremap_validate_for_test(base, page, page, RemapFlags::MAY_MOVE, 0),
         Ok(())
     );
 }
@@ -378,11 +378,8 @@ mod mremap_pages {
 
     const SLOT: usize = MAX_PROCESSES - 1;
     const PAGE: u64 = PAGE_SIZE as u64;
-    const PROT_READ: u64 = 1;
-    const PROT_WRITE: u64 = 1 << 1;
-    const MAYMOVE: u64 = 1;
-    const FIXED: u64 = 2;
-    const DONTUNMAP: u64 = 4;
+    const PROT_READ: Protection = Protection::READ;
+    const PROT_WRITE: Protection = Protection::WRITE;
 
     mod host_pool {
         use super::*;
@@ -460,18 +457,24 @@ mod mremap_pages {
         (root, Cleanup)
     }
 
-    fn flags_for(protection: u64) -> PageFlags {
+    fn flags_for(protection: Protection) -> PageFlags {
         let mut flags = PageFlags::USER;
-        if protection & PROT_READ != 0 {
+        if protection.readable() {
             flags = flags.union(PageFlags::READ);
         }
-        if protection & PROT_WRITE != 0 {
+        if protection.writable() {
             flags = flags.union(PageFlags::WRITE);
         }
         flags
     }
 
-    fn map_anon_pages(root: Frame, slot: usize, start: u64, length: u64, protection: u64) -> u64 {
+    fn map_anon_pages(
+        root: Frame,
+        slot: usize,
+        start: u64,
+        length: u64,
+        protection: Protection,
+    ) -> u64 {
         let end = start + length;
         crate::kernel_services::user::map_anon(root, start, end).unwrap();
         user_space::protect_user_range(
@@ -482,11 +485,9 @@ mod mremap_pages {
             flags_for(protection),
         )
         .unwrap();
-        with_table(slot, |vmas| {
-            vmas.insert(Vma::anon(start, end, protection as u8))
-        })
-        .unwrap()
-        .unwrap();
+        with_table(slot, |vmas| vmas.insert(Vma::anon(start, end, protection)))
+            .unwrap()
+            .unwrap();
         start
     }
 
@@ -567,7 +568,7 @@ mod mremap_pages {
                 start,
                 2 * PAGE,
                 4 * PAGE,
-                0,
+                RemapFlags::NONE,
                 0
             )),
             Ok(start)
@@ -593,7 +594,7 @@ mod mremap_pages {
                 start,
                 4 * PAGE,
                 PAGE,
-                0,
+                RemapFlags::NONE,
                 0
             )),
             Ok(start)
@@ -617,7 +618,7 @@ mod mremap_pages {
         // A blocker right after the source forces a move on growth.
         let blocker = start + PAGE;
         with_table(SLOT, |vmas| {
-            vmas.insert(Vma::anon(blocker, blocker + PAGE, PROT_READ as u8))
+            vmas.insert(Vma::anon(blocker, blocker + PAGE, PROT_READ))
         })
         .unwrap()
         .unwrap();
@@ -627,7 +628,7 @@ mod mremap_pages {
             start,
             PAGE,
             2 * PAGE,
-            MAYMOVE,
+            RemapFlags::MAY_MOVE,
             0,
         ))
         .unwrap();
@@ -655,7 +656,7 @@ mod mremap_pages {
                 moved,
                 2 * PAGE,
                 PAGE,
-                MAYMOVE | FIXED,
+                RemapFlags::MAY_MOVE | RemapFlags::FIXED,
                 dest,
             )),
             Ok(dest)
@@ -683,7 +684,7 @@ mod mremap_pages {
             start,
             PAGE,
             PAGE,
-            MAYMOVE | DONTUNMAP,
+            RemapFlags::MAY_MOVE | RemapFlags::DONT_UNMAP,
             0,
         ))
         .unwrap();
@@ -708,7 +709,7 @@ mod mremap_pages {
             vmas.insert(Vma::file(
                 file_start,
                 file_start + PAGE,
-                PROT_READ as u8,
+                PROT_READ,
                 (77, 88),
                 2 * PAGE,
             ))
@@ -722,7 +723,7 @@ mod mremap_pages {
                 file_start,
                 PAGE,
                 PAGE,
-                MAYMOVE | DONTUNMAP,
+                RemapFlags::MAY_MOVE | RemapFlags::DONT_UNMAP,
                 0,
             )),
             Err(Errno::EINVAL)
@@ -734,7 +735,7 @@ mod mremap_pages {
                 file_start,
                 PAGE,
                 PAGE,
-                MAYMOVE | FIXED,
+                RemapFlags::MAY_MOVE | RemapFlags::FIXED,
                 file_dest,
             )),
             Ok(file_dest)

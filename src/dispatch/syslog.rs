@@ -43,11 +43,14 @@ fn copy_out(ptr: u64, len: u64, bytes: &[u8]) -> i64 {
     if len == 0 {
         return 0;
     }
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
     let count = bytes.len().min(len);
-    buffer[..count].copy_from_slice(&bytes[..count]);
+    buffer.as_mut_slice()[..count].copy_from_slice(&bytes[..count]);
+    if let Err(error) = buffer.commit() {
+        return error.as_errno().as_i64();
+    }
     count as i64
 }
 
@@ -99,12 +102,17 @@ pub(super) fn sys_syslog(kind: u64, buf: u64, len: u64) -> i64 {
             if len == 0 {
                 return 0;
             }
-            let Some(buffer) = user_slice_mut(buf, len) else {
+            let Some(mut buffer) = user_slice_mut(buf, len) else {
                 return Errno::EFAULT.as_i64();
             };
             let mut cursor = READ_CURSOR.lock();
-            match klog::read_plain(&mut cursor, buffer) {
-                Ok(read) => read as i64,
+            let result = klog::read_plain(&mut cursor, buffer.as_mut_slice());
+            drop(cursor);
+            match result {
+                Ok(read) => match buffer.commit() {
+                    Ok(()) => read as i64,
+                    Err(error) => error.as_errno().as_i64(),
+                },
                 Err(error) => error.as_errno().as_i64(),
             }
         }

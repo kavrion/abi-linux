@@ -28,7 +28,7 @@ use crate::kernel_services::fs::vfs::{DirEntry, FileType, Inode, InodeRef, S_IFD
 
 use super::attr::{ATTR_MODE, Attribute, LINK_MODE, ParentAttr, SubAttr, Subdir};
 use super::catalog::{BlockType, Class, Device, DeviceKind};
-use crate::kernel_services::fs::sysfs::uevent::{self, Uevent};
+use crate::kernel_services::fs::sysfs::uevent::Uevent;
 
 /// Root inode number.
 pub(super) const ROOT_INO: u64 = 1;

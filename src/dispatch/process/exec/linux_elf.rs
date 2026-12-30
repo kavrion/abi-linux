@@ -19,6 +19,67 @@ use crate::kernel_services::libs::elf::{
 };
 use kernel_core::{KernelError, KernelResult};
 
+/// Convert a validated neutral ELF64 header and image bytes into an
+/// [`ImageInfo`] without interpreting ABI-specific headers beyond the basic
+/// load-segment table. Used by Linux adapter placement tests.
+#[cfg(test)]
+pub(crate) fn image_info_from_elf(header: &Elf64Header, elf: &[u8]) -> Option<ImageInfo> {
+    header.validate_image(elf).ok()?;
+    let kind = match header.e_type {
+        ET_EXEC => ImageKind::Fixed,
+        ET_DYN => ImageKind::PositionIndependent,
+        _ => return None,
+    };
+    let mut segments = Vec::new();
+    for index in 0..usize::from(header.e_phnum) {
+        let phase = header.program_header(elf, index).ok()?;
+        if !phase.is_load() || phase.p_memsz == 0 {
+            continue;
+        }
+        segments.push(ImageSegment {
+            offset: phase.p_offset,
+            file_size: phase.p_filesz,
+            vaddr: phase.p_vaddr,
+            mem_size: phase.p_memsz,
+            permissions: SegmentPermissions {
+                read: phase.is_readable(),
+                write: phase.is_writable(),
+                execute: phase.is_executable(),
+            },
+        });
+    }
+    let table_len = u64::from(header.e_phnum).checked_mul(PHDR_SIZE as u64)?;
+    let table_end = header.e_phoff.checked_add(table_len)?;
+    let mut phdr_vaddr = None;
+    for index in 0..usize::from(header.e_phnum) {
+        let phase = header.program_header(elf, index).ok()?;
+        if !phase.is_load() || !phase.is_readable() || phase.p_memsz == 0 {
+            continue;
+        }
+        let file_end = phase.p_offset.checked_add(phase.p_filesz)?;
+        if phase.p_offset > header.e_phoff || table_end > file_end {
+            continue;
+        }
+        let delta = header.e_phoff.checked_sub(phase.p_offset)?;
+        let vaddr = phase.p_vaddr.checked_add(delta)?;
+        let memory_end = phase.p_vaddr.checked_add(phase.p_memsz)?;
+        if vaddr.checked_add(table_len)? > memory_end {
+            continue;
+        }
+        phdr_vaddr = Some(vaddr);
+        break;
+    }
+    Some(ImageInfo {
+        kind,
+        entry: header.e_entry,
+        segments,
+        interpreter: None,
+        phdr_vaddr,
+        phnum: u64::from(header.e_phnum),
+        executable_stack: false,
+    })
+}
+
 /// Registered Linux image-format hooks.
 pub(super) const FORMAT: ImageFormat = ImageFormat {
     parse: parse_image,

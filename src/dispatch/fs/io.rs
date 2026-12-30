@@ -184,11 +184,14 @@ pub(crate) fn sys_getdents_common(fd: u64, ptr: u64, len: u64, classic: bool) ->
     if len == 0 {
         return Errno::EINVAL.as_i64();
     }
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
-    match getdents_cached(active_slot(), fd, buffer, classic) {
-        Ok(written) => written as i64,
+    match getdents_cached(active_slot(), fd, buffer.as_mut_slice(), classic) {
+        Ok(written) => match buffer.commit() {
+            Ok(()) => written as i64,
+            Err(error) => error.as_errno().as_i64(),
+        },
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -344,7 +347,7 @@ pub(crate) fn sys_pwrite64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
     let Some(bytes) = user_slice(ptr, count) else {
         return Errno::EFAULT.as_i64();
     };
-    match crate::kernel_services::fd::pwrite(fd, bytes, offset) {
+    match crate::kernel_services::fd::pwrite(fd, bytes.as_slice(), offset) {
         Ok(written) => written as i64,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -386,16 +389,19 @@ pub(crate) fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: u64) -> i64
         let Ok(len) = usize::try_from(len) else {
             return Errno::EINVAL.as_i64();
         };
-        let Some(buffer) = user_slice_mut(base, len) else {
+        let Some(mut buffer) = user_slice_mut(base, len) else {
             return Errno::EFAULT.as_i64();
         };
         let Some(position) = offset.checked_add(total) else {
             return Errno::EOVERFLOW.as_i64();
         };
-        let read = match crate::kernel_services::fd::pread(fd, buffer, position) {
+        let read = match crate::kernel_services::fd::pread(fd, buffer.as_mut_slice(), position) {
             Ok(read) => read,
             Err(error) => return error.as_errno().as_i64(),
         };
+        if let Err(error) = buffer.commit() {
+            return error.as_errno().as_i64();
+        }
         total = match total.checked_add(read as u64) {
             Some(total) => total,
             None => return Errno::EOVERFLOW.as_i64(),
@@ -449,7 +455,7 @@ pub(crate) fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: u64) -> i6
         let Some(position) = offset.checked_add(total) else {
             return Errno::EOVERFLOW.as_i64();
         };
-        let written = match crate::kernel_services::fd::pwrite(fd, bytes, position) {
+        let written = match crate::kernel_services::fd::pwrite(fd, bytes.as_slice(), position) {
             Ok(written) => written,
             Err(error) => return error.as_errno().as_i64(),
         };
@@ -539,5 +545,57 @@ mod tests {
             assert!(d64 > DIRENT64_HEADER + name_len);
             assert!(classic > DIRENT_HEADER + name_len);
         }
+    }
+
+    #[test]
+    fn dirent_type_values_match_linux_dirent_layout() {
+        use crate::kernel_services::fs::vfs::FileType;
+        assert_eq!(dirent_type(FileType::Dir), 4);
+        assert_eq!(dirent_type(FileType::File), 8);
+        assert_eq!(dirent_type(FileType::Symlink), 10);
+        assert_eq!(dirent_type(FileType::CharDevice), 2);
+        assert_eq!(dirent_type(FileType::BlockDevice), 6);
+        assert_eq!(dirent_type(FileType::Fifo), 1);
+        assert_eq!(dirent_type(FileType::Socket), 12);
+        assert_eq!(dirent_type(FileType::Unknown), 0);
+    }
+
+    #[test]
+    fn getdents_cached_handles_short_buffers_cursor_and_classic_layout() {
+        use crate::kernel_services::vfs::{lseek, open};
+        use abi_linux::flags::OpenFlags;
+        use abi_linux::types::{Mode, seek};
+        use kernel_core::KernelError;
+
+        let _vfs = crate::kernel_services::vfs::TEST_LOCK.lock();
+        crate::dispatch::install_kernel_hooks();
+        crate::kernel_services::vfs::init().unwrap();
+        crate::kernel_services::vfs::fd_init(0).unwrap();
+        let fd = open(
+            "/",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            Mode::new(0o755),
+        )
+        .unwrap();
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            getdents_cached(0, fd, &mut tiny, false),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+
+        let mut partial = [0u8; 32];
+        assert_eq!(getdents_cached(0, fd, &mut partial, false).unwrap(), 24);
+        assert_eq!(partial[18], 4);
+        assert_eq!(&partial[19..20], b".");
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+        let mut full = [0u8; 1024];
+        assert!(getdents_cached(0, fd, &mut full, false).unwrap() > 24);
+        assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
+
+        let mut classic = [0u8; 32];
+        assert_eq!(getdents_cached(0, fd, &mut classic, true).unwrap(), 24);
+        assert_eq!(&classic[18..19], b".");
+        crate::kernel_services::vfs::close(fd).unwrap();
     }
 }

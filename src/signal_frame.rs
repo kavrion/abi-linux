@@ -182,7 +182,7 @@ pub fn deliver(delivery: &SignalDelivery) -> bool {
     } else {
         SIGNAL_FRAME_LEN
     };
-    let Some(buffer) = user_mem::user_slice_mut_for(delivery.root, sig_rsp, frame_bytes) else {
+    let Some(mut buffer) = user_mem::user_slice_mut_for(delivery.root, sig_rsp, frame_bytes) else {
         return false;
     };
 
@@ -208,6 +208,9 @@ pub fn deliver(delivery: &SignalDelivery) -> bool {
         );
     }
 
+    if buffer.commit().is_err() {
+        return false;
+    }
     write_frame(
         delivery.frame,
         &handler_frame(action, delivery.signal, sig_rsp, siginfo),
