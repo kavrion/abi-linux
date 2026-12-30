@@ -95,16 +95,16 @@ ya no depende de `abi-linux`; su runtime Linux previo vive en
 `abi_linux::user_runtime`.
 El repo incluye el manifiesto instalable `abi-linux.toml` (schema 1,
 `default = false`, feature `kernel-adapter`, runtime arch/systemd/hyprland/xpm y
-conformance con `contract_tests=50`, `adapter_tests=761`, `signed=false`) y el
+conformance con `contract_tests=60`, `adapter_tests=820`, `signed=false`) y el
 `PKGBUILD` de `kavrion-abi-linux` (provides `abi-linux`, depends
 `kavrion-kernel`, instala `/usr/lib/kavrion/abis/abi-linux/manifest.toml`).
 
-Suite de host: **811 tests** con el default (`kernel-adapter` + `user-runtime`:
-50 de contrato + 761 de adaptador: dispatcher, seccomp, `signal_frame`,
+Suite de host: **880 tests** con el default (`kernel-adapter` + `user-runtime`:
+60 de contrato + 820 de adaptador: dispatcher, seccomp, `signal_frame`,
 `security_uapi`, `linux_views`, `linux_entry`, `user_runtime` y tests movidos
 de servicios/fs/net/gfx) y **50 tests** con `--no-default-features` (solo
 contrato standalone). El manifiesto `abi-linux.toml` está sincronizado en
-50/761. El crate usa `kernel-services` como dev-dependency con la feature
+50/820. El crate usa `kernel-services` como dev-dependency con la feature
 `test-support` para exponer sus helpers de prueba.
 
 | Documento | Contenido |

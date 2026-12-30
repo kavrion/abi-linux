@@ -33,7 +33,7 @@ con la feature `abi-linux` (perfil Arch-compat); el build por defecto es
 native-only. `repos/user` (`kernel-user`) es userland nativo KNA-1 sobre
 `kavrion-abi`; el runtime Linux está en `abi_linux::user_runtime` (feature
 `user-runtime`). El repo incluye además el manifiesto `abi-linux.toml`
-(schema 1, `default = false`, `contract_tests=50`, `adapter_tests=761`) y el
+(schema 1, `default = false`, `contract_tests=60`, `adapter_tests=820`) y el
 `PKGBUILD` de `kavrion-abi-linux`. Esta
 carpeta no sustituye al código ni a los tests: sirve para localizar rápido qué
 documento explica cada decisión, qué archivo implementa cada pieza y qué test
@@ -70,11 +70,11 @@ archivos.
 No hay carpeta `tests/`, `benches/` ni `examples/` en este repo. Los tests de
 host viven en `#[cfg(test)] mod tests` dentro de `src/`: con el default
 (`kernel-adapter` + `user-runtime`) se ejecuta el contrato (50) más el
-adaptador (**761 tests**: dispatcher, seccomp, `signal_frame`, `security_uapi`,
+adaptador (**762 tests**: dispatcher, seccomp, `signal_frame`, `security_uapi`,
 `linux_views`, `linux_entry`, `user_runtime` y tests movidos de servicios/fs/
-net/gfx) = **811 tests**; con `--no-default-features` quedan los **50 tests**
+net/gfx) = **880 tests**; con `--no-default-features` quedan los **50 tests**
 del contrato standalone. El bloque `conformance` de `abi-linux.toml` está
-sincronizado (50/761).
+sincronizado (50/820).
 
 ## Mapa orientado a tareas
 
@@ -120,13 +120,13 @@ sincronizado (50/761).
 | `syscall` | [`../src/syscall.rs`](../src/syscall.rs) | Números de syscall Linux x86_64 y dominios asociados. | `MAX_NR`, `nr`, `inotify`, `ioprio`, `waitid`. | 2 |
 | `time` | [`../src/time.rs`](../src/time.rs) | Relojes, timerfd y helpers de tiempo; reexporta `kavrion_abi::time`. | `CLOCK_*`, `USEC_PER_SEC`, `NSEC_PER_SEC_U64`, `tfd::*`, `Itimerspec`/`Itimerval`/`Timeval`/`Timespec`. | 1 |
 | `types` | [`../src/types.rs`](../src/types.rs) | Escalares neutrales reexportados y constantes Linux de argumentos. | `Pid`..`ClockId`, `seek`, `SyscallResult`, `STD*_FILENO`, `at`, `wait`, `rename`. | 2 |
-| `dispatch` (feature `kernel-adapter`) | [`../src/dispatch/`](../src/dispatch/) | Adaptador kernel Linux: handlers de syscalls sobre `kernel-services`, wrappers `Errno`, completions de pending, uAPI Linux extraída y políticas/codecs Linux (red/netlink/rtnetlink, DRM/input/device policy, proceso/exec/prioridad CFS/credenciales/wait status, montajes/F_SEAL/device numbers/tmpfs `mode=1777`, consola, poll/select, SysV IPC, klog, eventfd, namespaces, `BLK*`, `uevent`, `pending_address_writer`) e `install_kernel_hooks()`. | `dispatch()`, `install_kernel_hooks()`, `install_result_encoder()` y los módulos `fs`, `process`, `net`, `io`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `namespace`, `cred`, `user`, etc. | 761 (adaptador) |
+| `dispatch` (feature `kernel-adapter`) | [`../src/dispatch/`](../src/dispatch/) | Adaptador kernel Linux: handlers de syscalls sobre `kernel-services`, wrappers `Errno`, completions de pending, uAPI Linux extraída y políticas/codecs Linux (red/netlink/rtnetlink, DRM/input/device policy, proceso/exec/prioridad CFS/credenciales/wait status, montajes/F_SEAL/device numbers/tmpfs `mode=1777`, consola, poll/select, SysV IPC, klog, eventfd, namespaces, `BLK*`, `uevent`, `pending_address_writer`) e `install_kernel_hooks()`. | `dispatch()`, `install_kernel_hooks()`, `install_result_encoder()` y los módulos `fs`, `process`, `net`, `io`, `poll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `namespace`, `cred`, `user`, etc. | 820 (adaptador) |
 | `security_uapi` (feature `kernel-adapter`) | [`../src/security_uapi/`](../src/security_uapi/) | File caps `security.capability`/`VFS_CAP_*`, securebits y transformación de privilegios en exec; hooks `ExecPolicyHook`/`FilePrivilegeReader`/`PrivilegePolicy`. | `install_hooks()`, `file_caps`, `securebits`. | incluidos en adaptador |
 | `linux_views` (feature `kernel-adapter`) | [`../src/linux_views/`](../src/linux_views/) | Vistas Linux completas (`proc/`, `sysfs/`, `cgroup2/`, `devfs/`, `devpts/`, `kmsg.rs`, `uapi.rs`) instaladas en los contenedores neutrales de `kernel-fs`. | `install()`, `uninstall()`, `uapi::*`, `proc::*`, `sysfs::SysFs`, `cgroup2::Cgroup2Fs`, `devfs`, `devpts`, `kmsg`. | incluidos en adaptador |
 | `user_runtime` (feature `user-runtime`) | [`../src/user_runtime/`](../src/user_runtime/) | Runtime Linux opcional movido de `kernel-user`: wrappers de syscall, E/S y plan de init Linux. | `rt::*`, `io::*`, `init::*`. | incluidos en adaptador |
 
-Total: **811 tests** de host con el default (`kernel-adapter` + `user-runtime`):
-50 de contrato standalone (incluidos los 2 de `seccomp::abi`) y 761 de
+Total: **880 tests** de host con el default (`kernel-adapter` + `user-runtime`):
+60 de contrato standalone (incluidos los 2 de `seccomp::abi`) y 820 de
 adaptador (dispatcher, motor seccomp, `signal_frame`, `security_uapi`,
 `linux_views`, `linux_entry`, `user_runtime` y tests movidos de servicios/fs/
 net/gfx). La tabla no repite el detalle de cada campo; para eso está
@@ -195,7 +195,7 @@ traducción explícita de errores y descriptor de personalidad.
 
 | Tipo | Qué cubre | Comando |
 |---|---|---|
-| Host (811) | Contrato Linux (errno/capabilities/syscalls/señales/flags/layouts/montaje/cuotas/seccomp/statfs), dispatcher kernel (`fs`, `process`, `net`, `io`/DRM/input/console, `poll/epoll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `namespace`, `cred`, hooks de mount/device policy), motor seccomp (9 tests), codec `signal_frame` (10 tests), `security_uapi`, `linux_views` y `user_runtime`. | `cargo test -p abi-linux --offline -- --test-threads=1` |
+| Host (880) | Contrato Linux (errno/capabilities/syscalls/señales/flags/layouts/montaje/cuotas/seccomp/statfs), dispatcher kernel (`fs`, `process`, `net`, `io`/DRM/input/console, `poll/epoll`, `select`, `time`, `sysvipc`, `signal`, `xattr`, `futex`, `misc`, `inotify`, `namespace`, `cred`, hooks de mount/device policy), motor seccomp (9 tests), codec `signal_frame` (10 tests), `security_uapi`, `linux_views` y `user_runtime`. | `cargo test -p abi-linux --offline -- --test-threads=1` |
 | Contrato standalone (50) | El contrato Linux sin `kernel-adapter` ni servicios. | `cargo test -p abi-linux --no-default-features --offline` |
 | Compilación bare-metal | Que el crate compila para el target del kernel sin `std`. | `cargo check -p abi-linux --target x86_64-unknown-none --offline` |
 | Lint | Ausencia de avisos en el crate y sus tests. | `cargo clippy -p abi-linux --all-targets --offline -- -D warnings` |
@@ -204,8 +204,8 @@ traducción explícita de errores y descriptor de personalidad.
 No hay un binario bare-metal propio en este crate: los smokes ejercitan la ABI
 Linux a través de `kernel` y del userland del perfil compat.
 
-Validación local vigente (2026-12-29): workspace con **3067 tests** passed /
-0 failed / 1 ignored; `fmt --check`, clippy workspace all-targets, bare-metal
+Validación local vigente (2026-12-30): workspace con **3251 tests** passed /
+0 failed / 7 ignored; `fmt --check`, clippy workspace all-targets, bare-metal
 default y `abi-linux`, clippy UEFI `--features uefi,abi-linux`, builds
 native-only y UEFI release, `cargo tree` default sin `abi-linux`, tests de
 packaging y gate de `repos/tests/userland/build.sh` (default rc=2; explícito
@@ -252,7 +252,7 @@ ISO, `xtask image`, `mkxiso`, `xpm`/`xpkg`/`xpm-aur` en esta pasada.
   default de `kernel` no la enlaza (`cargo tree -p kernel` no muestra
   `abi-linux`). El paquete base ya existe: manifiesto `abi-linux.toml` (schema
   1, id `linux`, `default = false`, `kernel-adapter`, runtimes arch/systemd/
-  hyprland/xpm, `contract_tests=50`, `adapter_tests=761`, `signed=false`) y
+  hyprland/xpm, `contract_tests=60`, `adapter_tests=820`, `signed=false`) y
   `PKGBUILD` de `kavrion-abi-linux` (provides `abi-linux`, depends
   `kavrion-kernel`, instala `/usr/lib/kavrion/abis/abi-linux/manifest.toml`). El
   perfil Arch-compat sigue necesitando la capa para systemd/Hyprland/xpm.
@@ -290,7 +290,7 @@ ISO, `xtask image`, `mkxiso`, `xpm`/`xpkg`/`xpm-aur` en esta pasada.
   (`services/src/vfs/permissions.rs:197-245`), nombres de opciones tmpfs
   (`services/src/fd/mount.rs:291-333`), rutas de nodo y formato sysfs DRM
   (`services/src/drm/mod.rs:47-49,170-178` y
-  `services/src/drm/sysfs_hooks.rs`), `ping_group_range`
+  `services/src/drm/sysfs_hooks.rs`), `ping_group_range` (movido a `dispatch/net/ping_group_range.rs`)
   (`services/src/net/icmp_socket.rs:10-75`), comentarios `CLONE_NEWUTS`
   (`services/src/process/uts.rs`) y catálogo devfs de test-support
   (`services/src/vfs/state/test_support.rs`). En `kernel-fs`,

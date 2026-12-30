@@ -1,6 +1,6 @@
 # abi-linux — documentación técnica
 
-**Versión:** 0.2 · **Fase:** 2/3 del refactor ABI · **Tests de host:** 811 default (50 contrato + 761 adaptador) y 50 standalone
+**Versión:** 0.2 · **Fase:** 2/3 del refactor ABI · **Tests de host:** 880 default (60 contrato + 820 adaptador) y 60 standalone
 
 ## 1. Propósito
 
@@ -321,9 +321,9 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 
 ## 6. Testing
 
-- `cargo test -p abi-linux --offline -- --test-threads=1` en host: **811
-  tests** con el default (`kernel-adapter` + `user-runtime`): 50 de contrato
-  standalone + 761 de adaptador (dispatcher, motor seccomp, `signal_frame`,
+- `cargo test -p abi-linux --offline -- --test-threads=1` en host: **880
+  tests** con el default (`kernel-adapter` + `user-runtime`): 60 de contrato
+  standalone + 820 de adaptador (dispatcher, motor seccomp, `signal_frame`,
   `security_uapi`, `linux_views`, `linux_entry`, `user_runtime` y tests movidos
   de servicios/fs/net/gfx).
 - `cargo test -p abi-linux --no-default-features --offline`: **50 tests** del
@@ -331,7 +331,7 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
 - Reparto del contrato: `caps` 3, `convert` 2, `errno` 2, `flags` 5,
   `identity` 1, `mount` 2, `personality` 2, `quota` 2, `seccomp::abi` 2,
   `signal` 2, `socket` 1, `statfs` 2, `structs` 18, `syscall` 2, `time` 1,
-  `types` 2. El adaptador suma 761 tests (dispatcher y tests movidos; los
+  `types` 2. El adaptador suma 762 tests (dispatcher y tests movidos; los
   tests de layout de frame/señal, motor seccomp, `security_uapi`, `linux_views`,
   `linux_entry`, `user_runtime`, prioridad CFS, ELF64, `F_SEAL_*`, master/auth
   DRM y rtnetlink incluidos). El dispatcher cubre `fs`, `process`, `net`, `io`
@@ -386,7 +386,7 @@ impl kavrion_abi::AbiPersonality for LinuxPersonality { /* ... */ }
    tablas rtnetlink en `kernel-net`. Los timers KNA con polling/yield y el
    release firmado/hardware físico siguen pendientes.
 4. **Fase 4 (paquete base presente)**: manifiesto `abi-linux.toml` (schema 1,
-   `default=false`, `contract_tests=50`, `adapter_tests=761`) y `PKGBUILD` de
+   `default=false`, `contract_tests=60`, `adapter_tests=820`) y `PKGBUILD` de
    `kavrion-abi-linux` ya existen; el perfil Arch-compat activa la feature
    `abi-linux` (por ejemplo `xtask uefi` compila con `--features uefi,abi-linux`)
    y el build native-only no la enlaza. Quedan pendientes la
