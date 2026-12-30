@@ -47,6 +47,10 @@ fn names(node: &InodeRef) -> Vec<String> {
         .collect()
 }
 
+fn bitmap(words: &[u64]) -> InputBitmap {
+    InputBitmap::from_words(words.to_vec())
+}
+
 fn test_devices() -> Vec<InputDeviceInfo> {
     let mut keyboard = InputDeviceInfo::new("QEMU Virtio Keyboard");
     keyboard.phys = String::from("virtio-input/0");
@@ -55,11 +59,10 @@ fn test_devices() -> Vec<InputDeviceInfo> {
     keyboard.vendor = 0x0627;
     keyboard.product = 0x0001;
     keyboard.version = 0x0001;
-    keyboard.ev_bits = 0x0002_0013;
-    keyboard.key_bits[0] = 0xffff_ffff_ffff_fffe;
-    keyboard.key_bits[1] = 0x0000_0000_0000_0001;
-    keyboard.msc_bits = 0x5;
-    keyboard.led_bits = 0x2;
+    keyboard.ev_bits = bitmap(&[0x0002_0013]);
+    keyboard.key_bits = bitmap(&[0xffff_ffff_ffff_fffe, 0x0000_0000_0000_0001]);
+    keyboard.msc_bits = bitmap(&[0x5]);
+    keyboard.led_bits = bitmap(&[0x2]);
 
     let mut mouse = InputDeviceInfo::new("QEMU Virtio Mouse");
     mouse.phys = String::from("virtio-input/1");
@@ -67,11 +70,11 @@ fn test_devices() -> Vec<InputDeviceInfo> {
     mouse.vendor = 0x0627;
     mouse.product = 0x0002;
     mouse.version = 0x0001;
-    mouse.ev_bits = 0x0000_0007;
-    mouse.key_bits[4] = 0x001f_0000;
-    mouse.rel_bits = 0x0000_0103;
-    mouse.prop_bits = 0x0000_0001;
-    mouse.sw_bits = 0x1;
+    mouse.ev_bits = bitmap(&[0x0000_0007]);
+    mouse.key_bits = bitmap(&[0, 0, 0, 0, 0x001f_0000]);
+    mouse.rel_bits = bitmap(&[0x0000_0103]);
+    mouse.prop_bits = bitmap(&[0x0000_0001]);
+    mouse.sw_bits = bitmap(&[0x1]);
 
     let mut tablet = InputDeviceInfo::new("QEMU Virtio Tablet");
     tablet.phys = String::from("virtio-input/2");
@@ -79,13 +82,13 @@ fn test_devices() -> Vec<InputDeviceInfo> {
     tablet.vendor = 0x0627;
     tablet.product = 0x0003;
     tablet.version = 0x0100;
-    tablet.ev_bits = 0x0000_000b;
-    tablet.key_bits[4] = 0x0000_1000;
-    tablet.key_bits[5] = 0x0000_0400;
-    tablet.abs_bits = 0x3;
-    tablet.msc_bits = 0x10;
-    tablet.snd_bits = 0x4;
-    tablet.prop_bits = 0x2;
+    tablet.ev_bits = bitmap(&[0x0000_000b]);
+    tablet.key_bits = bitmap(&[0, 0, 0, 0, 0x0000_1000, 0x0000_0400]);
+    tablet.abs_bits = bitmap(&[0x3]);
+    tablet.msc_bits = bitmap(&[0x10]);
+    tablet.snd_bits = bitmap(&[0x4]);
+    tablet.prop_bits = bitmap(&[0x2]);
+    tablet.abs_info = alloc::vec![InputAbsInfo::default(); ABS_AXIS_COUNT];
     tablet.abs_info[0] = InputAbsInfo {
         minimum: 0,
         maximum: 4095,
@@ -286,6 +289,91 @@ fn input_capacity_is_bounded_to_32_nodes() {
         b"0x1af4\n"
     );
     clear_input_devices_hook();
+}
+
+fn wide_devices() -> Vec<InputDeviceInfo> {
+    let mut info = InputDeviceInfo::new("Wide input");
+    let mut key_bytes = [0u8; 96];
+    key_bytes[0] = 0x01;
+    key_bytes[95] = 0x80;
+    info.key_bits = InputBitmap::from_bytes(&key_bytes);
+
+    let mut ff_bytes = [0u8; 16];
+    ff_bytes[0] = 0x03;
+    ff_bytes[15] = 0x80;
+    info.ff_bits = InputBitmap::from_bytes(&ff_bytes);
+
+    info.abs_bits = InputBitmap::from_words(alloc::vec![0x8000_0000_0000_0000, 0xffff]);
+    info.rel_bits = InputBitmap::from_words(alloc::vec![0x1, 0xdead]);
+    info.led_bits = InputBitmap::from_words(alloc::vec![0x8000_0000_0000_0000]);
+    info.snd_bits = InputBitmap::from_words(alloc::vec![0x5]);
+    info.prop_bits = InputBitmap::from_words(alloc::vec![0x0001_0000, 0x1]);
+    info.abs_info = alloc::vec![InputAbsInfo::default(); 65];
+    info.abs_info[0] = InputAbsInfo {
+        minimum: -100,
+        maximum: 100,
+        fuzz: 1,
+        flat: 2,
+        resolution: 3,
+    };
+    info.abs_info[64].maximum = 4096;
+    alloc::vec![info]
+}
+
+#[test]
+fn dynamic_input_renders_wide_bitmaps_with_linux_widths() {
+    set_input_devices_hook(wide_devices);
+    let snapshot =
+        crate::kernel_services::fs::sysfs::input_devices_snapshot().expect("wide snapshot");
+    assert_eq!(snapshot[0].abs_info.len(), 65);
+    assert_eq!(snapshot[0].abs_info[64].maximum, 4096);
+    assert_eq!(snapshot[0].ff_bits.len(), 2);
+    assert_eq!(snapshot[0].key_bits.len(), 12);
+
+    let root = mounted();
+    let event = lookup(&root, "devices/virtual/input/event0");
+    assert_eq!(read_all(&event.lookup("properties").unwrap()), b"10000\n");
+    let caps = event.lookup("capabilities").unwrap();
+    assert_eq!(
+        read_all(&caps.lookup("key").unwrap()),
+        b"8000000000000000 0 0 0 0 0 0 0 0 0 0 1\n"
+    );
+    assert_eq!(
+        read_all(&caps.lookup("ff").unwrap()),
+        b"8000000000000000 3\n"
+    );
+    assert_eq!(
+        read_all(&caps.lookup("abs").unwrap()),
+        b"8000000000000000\n"
+    );
+    assert_eq!(read_all(&caps.lookup("rel").unwrap()), b"1\n");
+    assert_eq!(
+        read_all(&caps.lookup("led").unwrap()),
+        b"8000000000000000\n"
+    );
+    assert_eq!(read_all(&caps.lookup("snd").unwrap()), b"5\n");
+    clear_input_devices_hook();
+}
+
+#[test]
+fn neutral_input_snapshot_has_no_linux_fixed_layout() {
+    let source = include_str!("../../../../fs/src/sysfs/input.rs");
+    for token in [
+        "KEY_CNT",
+        "ABS_MAX",
+        "KEY_MAX",
+        "ABS_CNT",
+        "INPUT_KEY_WORDS",
+        "INPUT_ABS_COUNT",
+        "[u64; 12]",
+        "[InputAbsInfo; 64]",
+        "evdev",
+    ] {
+        assert!(
+            !source.contains(token),
+            "neutral input snapshot leaked {token:?}"
+        );
+    }
 }
 
 #[test]

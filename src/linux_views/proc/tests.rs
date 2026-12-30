@@ -230,12 +230,12 @@ fn backend_hostname_routes_through_uts_and_net() {
     crate::kernel_services::process::test_support::clear();
     crate::kernel_services::process::uts::reset_namespaces();
 
-    let _net_lock = crate::kernel_services::net::RANGE_TEST_LOCK.lock();
+    let _net_lock = crate::dispatch::net::ping_group_range::PING_GROUP_RANGE_TEST_LOCK.lock();
     let previous = BACKEND.ping_group_range().expect("kernel range");
     assert_eq!(BACKEND.set_ping_group_range(1000, 2000), Some(Ok(())));
     assert_eq!(BACKEND.ping_group_range(), Some((1000, 2000)));
     assert_eq!(
-        crate::kernel_services::net::ping_group_range(),
+        crate::dispatch::net::ping_group_range::ping_group_range(),
         (1000, 2000)
     );
     assert_eq!(

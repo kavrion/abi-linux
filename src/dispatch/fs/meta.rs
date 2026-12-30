@@ -15,8 +15,12 @@ use abi_linux::types::{Mode, at};
 use kernel_core::{KernelError, KernelResult};
 
 use crate::kernel_services::vfs::Metadata;
+use crate::kernel_services::vfs::permissions::{
+    AccessIdentity, access_fd_mode_with_identity, access_path_mode_nofollow_with_identity,
+    access_path_mode_with_identity,
+};
 
-use super::super::user::{user_cstr, user_slice_mut, write_user};
+use super::super::user::{user_cstr, validate_user_write, write_user};
 use super::path::{
     decode_dirfd, resolve_dirfd, resolve_dirfd_nofollow, resolve_user_path,
     resolve_user_path_nofollow,
@@ -199,7 +203,7 @@ pub(crate) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, mask: u64, buf: u64) -
     let dirfd = decode_dirfd(dirfd);
     // Validate the output buffer before walking the path so a bad pointer is
     // EFAULT even when the path is missing.
-    if user_slice_mut(buf, size_of::<Statx>()).is_none() {
+    if !validate_user_write(buf, size_of::<Statx>()) {
         return Errno::EFAULT.as_i64();
     }
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
@@ -212,7 +216,36 @@ pub(crate) fn sys_statx(dirfd: u64, ptr: u64, flags: u64, mask: u64, buf: u64) -
     }
 }
 
-/// `access(path, mode)`: check existence and DAC for `mode`.
+/// Linux `AT_EACCESS`: check using effective IDs instead of real IDs.
+const AT_EACCESS: u32 = 0x200;
+/// Linux `AT_SYMLINK_NOFOLLOW`.
+const AT_SYMLINK_NOFOLLOW: u32 = at::SYMLINK_NOFOLLOW as u32;
+/// Linux `AT_EMPTY_PATH`.
+const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
+
+/// Validate `faccessat2` flags and choose the real or effective ID view.
+fn access_flags_and_identity(flags: u64) -> Result<(u32, AccessIdentity), Errno> {
+    let flags = match u32::try_from(flags) {
+        Ok(flags) if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) == 0 => flags,
+        _ => return Err(Errno::EINVAL),
+    };
+    let identity = if flags & AT_EACCESS != 0 {
+        AccessIdentity::Effective
+    } else {
+        AccessIdentity::Real
+    };
+    Ok((flags, identity))
+}
+
+/// Convert an access result into the syscall return value.
+fn access_result(result: KernelResult<()>) -> i64 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+/// `access(path, mode)`: check existence and DAC for `mode` with real IDs.
 pub(crate) fn sys_access(ptr: u64, mode: u64) -> i64 {
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
         Ok(path) => path,
@@ -223,16 +256,17 @@ pub(crate) fn sys_access(ptr: u64, mode: u64) -> i64 {
         Err(errno) => return errno.as_i64(),
     };
     let mode = Mode::new((mode as u32) & 0o7);
-    match crate::kernel_services::vfs::access_path_mode(&absolute, mode) {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
-    }
+    access_result(access_path_mode_with_identity(
+        &absolute,
+        mode,
+        AccessIdentity::Real,
+    ))
 }
 
 /// `faccessat(dirfd, path, mode)`: same resolution as `newfstatat`, no buffer.
 ///
-/// The plain syscall carries no flags, so empty paths are not resolved through
-/// `AT_EMPTY_PATH`.
+/// The plain syscall carries no flags, so it checks with real IDs and empty
+/// paths are not resolved through `AT_EMPTY_PATH`.
 pub(crate) fn sys_faccessat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
     let dirfd = decode_dirfd(dirfd);
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
@@ -244,25 +278,24 @@ pub(crate) fn sys_faccessat(dirfd: u64, ptr: u64, mode: u64) -> i64 {
         Err(errno) => return errno.as_i64(),
     };
     let mode = Mode::new((mode as u32) & 0o7);
-    match crate::kernel_services::vfs::access_path_mode(&absolute, mode) {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
-    }
+    access_result(access_path_mode_with_identity(
+        &absolute,
+        mode,
+        AccessIdentity::Real,
+    ))
 }
 
 /// `faccessat2(dirfd, path, mode, flags)`: access with Linux2 flags.
 ///
-/// The kernel has no permission model yet, so a non-empty path only checks
-/// existence and the final-symlink policy. Empty paths with `AT_EMPTY_PATH`
-/// validate the descriptor itself; this is what glibc's `access_fd(fd, "",
+/// Real IDs are used by default. `AT_EACCESS` selects the effective filesystem
+/// IDs and effective capabilities; supplementary groups are included in both
+/// views. `AT_SYMLINK_NOFOLLOW` keeps the final symlink and `AT_EMPTY_PATH`
+/// checks the descriptor itself, which is what glibc's `access_fd(fd, "",
 /// AT_EMPTY_PATH)` needs.
 pub(crate) fn sys_faccessat2(dirfd: u64, ptr: u64, mode: u64, flags: u64) -> i64 {
-    const AT_EACCESS: u32 = 0x200;
-    const AT_SYMLINK_NOFOLLOW: u32 = at::SYMLINK_NOFOLLOW as u32;
-    const AT_EMPTY_PATH: u32 = at::EMPTY_PATH as u32;
-    let flags = match u32::try_from(flags) {
-        Ok(flags) if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) == 0 => flags,
-        _ => return Errno::EINVAL.as_i64(),
+    let (flags, identity) = match access_flags_and_identity(flags) {
+        Ok(parsed) => parsed,
+        Err(errno) => return errno.as_i64(),
     };
     let dirfd = decode_dirfd(dirfd);
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
@@ -279,11 +312,11 @@ pub(crate) fn sys_faccessat2(dirfd: u64, ptr: u64, mode: u64, flags: u64) -> i64
         if !crate::kernel_services::vfs::is_open(fd) {
             return Errno::EBADF.as_i64();
         }
-        return match crate::kernel_services::vfs::access_fd_mode(fd, Mode::new((mode as u32) & 0o7))
-        {
-            Ok(()) => 0,
-            Err(error) => error.as_errno().as_i64(),
-        };
+        return access_result(access_fd_mode_with_identity(
+            fd,
+            Mode::new((mode as u32) & 0o7),
+            identity,
+        ));
     }
     let absolute = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         resolve_dirfd_nofollow(dirfd, &path)
@@ -296,14 +329,11 @@ pub(crate) fn sys_faccessat2(dirfd: u64, ptr: u64, mode: u64, flags: u64) -> i64
     };
     let mode = Mode::new((mode as u32) & 0o7);
     let result = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        crate::kernel_services::vfs::access_path_mode_nofollow(&absolute, mode)
+        access_path_mode_nofollow_with_identity(&absolute, mode, identity)
     } else {
-        crate::kernel_services::vfs::access_path_mode(&absolute, mode)
+        access_path_mode_with_identity(&absolute, mode, identity)
     };
-    match result {
-        Ok(()) => 0,
-        Err(error) => error.as_errno().as_i64(),
-    }
+    access_result(result)
 }
 
 /// Synthetic major number used for every filesystem device identifier.
@@ -778,5 +808,28 @@ mod mount_id_tests {
         );
 
         crate::kernel_services::vfs::umount("/mnt").expect("umount");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_flags_choose_real_or_effective_identity() {
+        assert_eq!(access_flags_and_identity(0), Ok((0, AccessIdentity::Real)));
+        assert_eq!(
+            access_flags_and_identity(0x200),
+            Ok((0x200, AccessIdentity::Effective))
+        );
+        assert_eq!(
+            access_flags_and_identity(u64::from(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)),
+            Ok((
+                AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
+                AccessIdentity::Effective
+            ))
+        );
+        assert_eq!(access_flags_and_identity(0x400), Err(Errno::EINVAL));
+        assert_eq!(access_flags_and_identity(1 << 32), Err(Errno::EINVAL));
     }
 }

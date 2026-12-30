@@ -23,9 +23,9 @@ const MAX_BLOB_BYTES: usize = 64 * 1024;
 pub fn get_property<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
     let mut request = read_arg::<U, DrmModeGetProperty>(user, arg)?;
     let def = property(request.prop_id).ok_or(KernelError::NotFound)?;
-    request.flags = property_flags_to_uapi(def.flags);
+    request.flags = property_flags_to_uapi(def.flags).ok_or(KernelError::InvalidArgument)?;
     request.name = [0u8; DRM_PROP_NAME_LEN];
-    let name = def.name.as_bytes();
+    let name = property_name_to_uapi(def.kind).as_bytes();
     let name_copy = name.len().min(DRM_PROP_NAME_LEN - 1);
     request.name[..name_copy].copy_from_slice(&name[..name_copy]);
     let values: Vec<u64> = if let Some(kind) = def.object_type {
@@ -55,7 +55,7 @@ pub fn get_property<U: UserCopy>(arg: u64, user: &mut U) -> KernelResult<i64> {
         for (index, entry) in def.enums.iter().take(enums_capacity).enumerate() {
             let mut record = [0u8; core::mem::size_of::<DrmModePropertyEnum>()];
             record[..8].copy_from_slice(&entry.value.to_le_bytes());
-            let name = entry.name.as_bytes();
+            let name = property_enum_name_to_uapi(entry.name).as_bytes();
             let copy = name.len().min(DRM_PROP_NAME_LEN - 1);
             record[8..8 + copy].copy_from_slice(&name[..copy]);
             let offset = index * stride;

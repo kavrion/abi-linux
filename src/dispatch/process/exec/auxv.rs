@@ -2,8 +2,16 @@
 //!
 //! The generic stack builder in `kernel-services` owns the `argc`/argv/envp
 //! layout, string placement and alignment. This module owns the Linux tags,
-//! the x86_64 feature bits, the kernel tick frequency and the pair layout for
-//! static and biased initial stacks.
+//! the x86_64 feature bits, the kernel tick frequency, the credential identity
+//! reported through `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`/`AT_SECURE` and the
+//! pair layout for static and biased initial stacks.
+//!
+//! `execve` computes the post-exec credentials before building the initial
+//! stack and publishes them through a per-CPU pending slot; the profile fills
+//! both static and dynamic stacks from that snapshot.
+
+use kernel_core::arch::x86_64::percpu::{self, MAX_CPUS};
+use kernel_core::sync::SpinLock;
 
 use crate::kernel_services::exec::stack::{AuxvInput, AuxvPair, AuxvProfile, StackKind};
 use crate::kernel_services::libs::elf::PHDR_SIZE;
@@ -34,8 +42,108 @@ pub(super) const HWCAP_BASE: u64 = 0x0700_8011;
 pub(super) const CLKTCK: u64 = 100;
 /// Number of dynamic auxv pairs including the trailing `AT_NULL`.
 pub(super) const DYNAMIC_PAIRS: usize = 18;
-/// Number of static auxv pairs (only the `AT_NULL` terminator).
-pub(super) const STATIC_PAIRS: usize = 1;
+/// Number of static auxv pairs: `AT_PAGESZ`, the four credential IDs,
+/// `AT_SECURE`, `AT_RANDOM` and the trailing `AT_NULL` terminator.
+pub(super) const STATIC_PAIRS: usize = 8;
+
+/// Post-exec credential identity supplied to the Linux initial stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExecIdentity {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub secure: bool,
+}
+
+impl ExecIdentity {
+    /// Identity reported before any exec has published a snapshot.
+    pub(crate) const DEFAULT: Self = Self {
+        uid: 0,
+        euid: 0,
+        gid: 0,
+        egid: 0,
+        secure: false,
+    };
+
+    /// Build one identity snapshot.
+    pub(crate) const fn new(uid: u32, euid: u32, gid: u32, egid: u32, secure: bool) -> Self {
+        Self {
+            uid,
+            euid,
+            gid,
+            egid,
+            secure,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingSlot {
+    active: bool,
+    identity: ExecIdentity,
+}
+
+const EMPTY_SLOT: PendingSlot = PendingSlot {
+    active: false,
+    identity: ExecIdentity::DEFAULT,
+};
+
+/// Pending post-exec identities, one per CPU.
+///
+/// Syscall execution is not preempted on this kernel, so the CPU slot stays
+/// stable from `execve` entry through stack construction. Using per-CPU slots
+/// also avoids taking `PROCESSES` while the frame allocator lock is held by
+/// the static image loader.
+static PENDING: SpinLock<[PendingSlot; MAX_CPUS]> = SpinLock::new([EMPTY_SLOT; MAX_CPUS]);
+
+fn current_cpu_slot() -> usize {
+    percpu::current_index()
+        .filter(|slot| *slot < MAX_CPUS)
+        .unwrap_or(0)
+}
+
+/// RAII owner of the current CPU's pending exec identity.
+pub(crate) struct PendingExecGuard {
+    slot: usize,
+}
+
+impl Drop for PendingExecGuard {
+    fn drop(&mut self) {
+        let mut pending = PENDING.lock();
+        pending[self.slot] = EMPTY_SLOT;
+    }
+}
+
+/// Publish the post-exec identity for the stack built by the current exec.
+pub(crate) fn begin_exec(identity: ExecIdentity) -> PendingExecGuard {
+    let slot = current_cpu_slot();
+    let mut pending = PENDING.lock();
+    pending[slot] = PendingSlot {
+        active: true,
+        identity,
+    };
+    PendingExecGuard { slot }
+}
+
+/// Replace the pending identity after an interpreter path redirect.
+pub(crate) fn refresh_exec(identity: ExecIdentity) {
+    let slot = current_cpu_slot();
+    let mut pending = PENDING.lock();
+    if pending[slot].active {
+        pending[slot].identity = identity;
+    }
+}
+
+fn current_identity() -> ExecIdentity {
+    let slot = current_cpu_slot();
+    let pending = PENDING.lock();
+    if pending[slot].active {
+        pending[slot].identity
+    } else {
+        ExecIdentity::DEFAULT
+    }
+}
 
 /// Linux profile resolver registered in the neutral stack builder.
 pub(super) fn profile(kind: StackKind) -> Option<AuxvProfile> {
@@ -51,18 +159,28 @@ pub(super) fn profile(kind: StackKind) -> Option<AuxvProfile> {
     }
 }
 
-/// Minimal static stack auxv: only the terminating `AT_NULL` pair.
-fn fill_static(_input: &AuxvInput, out: &mut [AuxvPair]) {
-    if let Some(pair) = out.first_mut() {
-        *pair = AuxvPair {
-            tag: AT_NULL,
-            value: 0,
-        };
+/// Minimal static stack auxv with page size, post-exec identity and
+/// the in-frame `AT_RANDOM` pointer supplied by the stack builder.
+fn fill_static(input: &AuxvInput, out: &mut [AuxvPair]) {
+    let identity = current_identity();
+    let pairs = [
+        (AT_PAGESZ, input.page_size),
+        (AT_UID, u64::from(identity.uid)),
+        (AT_EUID, u64::from(identity.euid)),
+        (AT_GID, u64::from(identity.gid)),
+        (AT_EGID, u64::from(identity.egid)),
+        (AT_SECURE, u64::from(identity.secure)),
+        (AT_RANDOM, input.random),
+        (AT_NULL, 0),
+    ];
+    for (slot, (tag, value)) in out.iter_mut().zip(pairs) {
+        *slot = AuxvPair { tag, value };
     }
 }
 
 /// Full Linux auxiliary vector for dynamic and static-PIE images.
 fn fill_dynamic(input: &AuxvInput, out: &mut [AuxvPair]) {
+    let identity = current_identity();
     let pairs = [
         (AT_PHDR, input.phdr),
         (AT_PHENT, PHDR_SIZE as u64),
@@ -71,13 +189,13 @@ fn fill_dynamic(input: &AuxvInput, out: &mut [AuxvPair]) {
         (AT_BASE, input.base),
         (AT_FLAGS, 0),
         (AT_ENTRY, input.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
+        (AT_UID, u64::from(identity.uid)),
+        (AT_EUID, u64::from(identity.euid)),
+        (AT_GID, u64::from(identity.gid)),
+        (AT_EGID, u64::from(identity.egid)),
         (AT_HWCAP, HWCAP_BASE),
         (AT_HWCAP2, 0),
-        (AT_SECURE, 0),
+        (AT_SECURE, u64::from(identity.secure)),
         (AT_RANDOM, input.random),
         (AT_EXECFN, input.execfn),
         (AT_CLKTCK, CLKTCK),

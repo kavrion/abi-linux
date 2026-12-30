@@ -142,8 +142,9 @@ pub fn add_fb2(file: &DrmFile, dumb: &DumbBuffer) -> u32 {
 
 pub fn create_mode_blob(file: &DrmFile, mode: &DrmModeModeInfo) -> u32 {
     let mut user = FakeUser::new();
-    let bytes =
-        super::super::convert::encode_mode_info(&super::super::convert::mode_from_uapi(mode));
+    let bytes = super::super::convert::encode_mode_info(
+        &super::super::convert::mode_from_uapi(mode).unwrap(),
+    );
     user.write_bytes(1024, &bytes);
     let data = user.ptr(1024);
     user.write_struct(

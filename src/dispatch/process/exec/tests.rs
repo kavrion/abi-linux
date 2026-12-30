@@ -3,8 +3,9 @@
 //! contents.
 
 use super::auxv::{
-    self, AT_BASE, AT_CLKTCK, AT_ENTRY, AT_EXECFN, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT,
-    AT_PHNUM, AT_RANDOM, AT_SECURE, CLKTCK, DYNAMIC_PAIRS, HWCAP_BASE, STATIC_PAIRS,
+    self, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_HWCAP, AT_NULL,
+    AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_UID, CLKTCK, DYNAMIC_PAIRS,
+    HWCAP_BASE, STATIC_PAIRS,
 };
 use super::linux_elf;
 use crate::kernel_services::exec::stack::{self, AuxvInput, AuxvPair, StackFrame, StackKind};
@@ -14,13 +15,21 @@ use crate::kernel_services::exec::test_support::{
 use crate::kernel_services::libs::elf::{
     EHDR_SIZE, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PHDR_SIZE, PT_GNU_STACK, PT_INTERP, PT_LOAD,
 };
-use crate::kernel_services::user::{USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP};
+use crate::kernel_services::process::{CapabilitySets, Credentials, ExecImage, FilePrivilege};
+use crate::kernel_services::user::{
+    USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_TOP, USER_STACK_BOTTOM, USER_STACK_TOP,
+};
+use crate::security_uapi::file_caps::FileCapability;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use kernel_core::KernelError;
+use kernel_core::sync::SpinLock;
 use kernel_core::user_space::USER_HIGH_BASE;
+
+/// Serializes tests that publish a pending exec auxv identity.
+static AUXV_TEST_LOCK: SpinLock<()> = SpinLock::new(());
 
 fn image_with_interp(path: &[u8]) -> Vec<u8> {
     let path_offset = EHDR_SIZE + 2 * PHDR_SIZE;
@@ -109,6 +118,55 @@ fn build_linux_stack(
         USER_HIGH_STACK_BOTTOM,
     )
     .expect("stack")
+}
+
+fn unprivileged_credentials() -> Credentials {
+    let mut creds = Credentials::root();
+    creds.uid = 1000;
+    creds.euid = 1000;
+    creds.suid = 1000;
+    creds.gid = 2000;
+    creds.egid = 2000;
+    creds.sgid = 2000;
+    creds.fsuid = 1000;
+    creds.fsgid = 2000;
+    creds.caps = CapabilitySets::empty();
+    creds.caps.bounding = CapabilitySets::ALL_KNOWN;
+    creds
+}
+
+fn file_capability_image(cap: u32) -> ExecImage {
+    let capability = FileCapability {
+        permitted: 1u64 << cap,
+        inheritable: 0,
+        effective: true,
+        revision: 2,
+        rootid: 0,
+    };
+    ExecImage {
+        file_privilege: Some(FilePrivilege {
+            data: capability.encode_v2().to_vec(),
+        }),
+        ..ExecImage::default()
+    }
+}
+
+fn build_static_linux_stack(argv: &[String], envp: &[String], random: &[u8; 16]) -> StackFrame {
+    let profile = auxv::profile(StackKind::Static).expect("static profile");
+    stack::build_with_profile(
+        profile,
+        argv,
+        envp,
+        None,
+        Some(random),
+        AuxvInput {
+            page_size: 4096,
+            ..AuxvInput::default()
+        },
+        USER_STACK_TOP,
+        USER_STACK_BOTTOM,
+    )
+    .expect("static stack")
 }
 
 #[test]
@@ -227,6 +285,7 @@ fn required_prefix_covers_headers_and_load_segments() {
 
 #[test]
 fn dynamic_stack_is_aligned_and_carries_the_full_auxv() {
+    let _lock = AUXV_TEST_LOCK.lock();
     let argv = [String::from("hello-dyn"), String::from("argument")];
     let envp = [String::from("PATH=/bin"), String::from("X=1")];
     let execfn = "/usr/bin/hello-dyn";
@@ -293,17 +352,82 @@ fn dynamic_stack_is_aligned_and_carries_the_full_auxv() {
 }
 
 #[test]
-fn static_profile_writes_only_at_null() {
+fn static_profile_reports_pagesz_random_default_identity_and_terminator() {
+    let _lock = AUXV_TEST_LOCK.lock();
     let profile = auxv::profile(StackKind::Static).expect("profile");
     assert_eq!(profile.pairs, STATIC_PAIRS);
     let mut pairs = [AuxvPair::default(); STATIC_PAIRS];
-    (profile.fill)(&AuxvInput::default(), &mut pairs);
-    assert_eq!(pairs[0].tag, AT_NULL);
-    assert_eq!(pairs[0].value, 0);
+    (profile.fill)(
+        &AuxvInput {
+            page_size: 4096,
+            random: 0x0040_1234,
+            ..AuxvInput::default()
+        },
+        &mut pairs,
+    );
+    assert_eq!(
+        pairs,
+        [
+            AuxvPair {
+                tag: AT_PAGESZ,
+                value: 4096
+            },
+            AuxvPair {
+                tag: AT_UID,
+                value: 0
+            },
+            AuxvPair {
+                tag: AT_EUID,
+                value: 0
+            },
+            AuxvPair {
+                tag: AT_GID,
+                value: 0
+            },
+            AuxvPair {
+                tag: AT_EGID,
+                value: 0
+            },
+            AuxvPair {
+                tag: AT_SECURE,
+                value: 0
+            },
+            AuxvPair {
+                tag: AT_RANDOM,
+                value: 0x0040_1234
+            },
+            AuxvPair {
+                tag: AT_NULL,
+                value: 0
+            },
+        ]
+    );
+}
+
+#[test]
+fn static_stack_carries_pagesz_and_in_frame_at_random_bytes() {
+    let _lock = AUXV_TEST_LOCK.lock();
+    let argv = [String::from("static"), String::from("arg")];
+    let envp = [String::from("PATH=/bin")];
+    let random = [0x3cu8; 16];
+    let stack = build_static_linux_stack(&argv, &envp, &random);
+
+    assert!(stack.start.is_multiple_of(16));
+    assert_eq!(stack.start + stack.bytes.len() as u64, USER_STACK_TOP);
+    assert!(stack.start >= USER_STACK_BOTTOM);
+
+    let seen = parsed_auxv(&stack);
+    assert_eq!(seen.get(&AT_PAGESZ), Some(&4096));
+    let stack_end = stack.start + stack.bytes.len() as u64;
+    let random_pointer = *seen.get(&AT_RANDOM).expect("AT_RANDOM");
+    assert!((stack.start..stack_end).contains(&random_pointer));
+    let offset = (random_pointer - stack.start) as usize;
+    assert_eq!(&stack.bytes[offset..offset + 16], &random);
 }
 
 #[test]
 fn static_pie_stack_carries_self_relocation_auxv() {
+    let _lock = AUXV_TEST_LOCK.lock();
     let image = static_pie_image();
     let info = parsed(&image);
     assert_eq!(info.interpreter, None);
@@ -347,7 +471,97 @@ fn static_pie_stack_carries_self_relocation_auxv() {
 }
 
 #[test]
+fn auxv_reports_secure_and_ids_for_setuid_file_cap_and_normal_execs() {
+    let _lock = AUXV_TEST_LOCK.lock();
+    let argv = [String::from("prog")];
+    let envp = [String::from("PATH=/bin")];
+    let old = unprivileged_credentials();
+    let dynamic_image = static_pie_image();
+    let cases = [
+        (
+            "normal",
+            ExecImage::default(),
+            0u64,
+            1000u64,
+            1000u64,
+            2000u64,
+            2000u64,
+        ),
+        (
+            "setuid",
+            ExecImage {
+                setuid: true,
+                uid: 0,
+                ..ExecImage::default()
+            },
+            1,
+            1000,
+            0,
+            2000,
+            2000,
+        ),
+        (
+            "filecap",
+            file_capability_image(kavrion_abi::caps::CHOWN),
+            1,
+            1000,
+            1000,
+            2000,
+            2000,
+        ),
+    ];
+
+    for (label, image, secure, uid, euid, gid, egid) in cases {
+        let (next, _, planned_secure) =
+            crate::security_uapi::file_caps::plan_exec_credentials(&old, &image, false);
+        assert_eq!(planned_secure, secure != 0, "{label}");
+        let identity =
+            auxv::ExecIdentity::new(next.uid, next.euid, next.gid, next.egid, planned_secure);
+        let guard = auxv::begin_exec(identity);
+        let dynamic = build_linux_stack(&dynamic_image, &argv, &envp, "/usr/bin/prog", &[0x5a; 16]);
+        let seen = parsed_auxv(&dynamic);
+        assert_eq!(seen.get(&AT_SECURE), Some(&secure), "{label} dynamic");
+        assert_eq!(seen.get(&AT_UID), Some(&uid), "{label} dynamic");
+        assert_eq!(seen.get(&AT_EUID), Some(&euid), "{label} dynamic");
+        assert_eq!(seen.get(&AT_GID), Some(&gid), "{label} dynamic");
+        assert_eq!(seen.get(&AT_EGID), Some(&egid), "{label} dynamic");
+        drop(guard);
+
+        let guard = auxv::begin_exec(identity);
+        let static_stack = build_static_linux_stack(&argv, &envp, &[0x5a; 16]);
+        let seen = parsed_auxv(&static_stack);
+        assert_eq!(seen.get(&AT_SECURE), Some(&secure), "{label} static");
+        assert_eq!(seen.get(&AT_UID), Some(&uid), "{label} static");
+        assert_eq!(seen.get(&AT_EUID), Some(&euid), "{label} static");
+        assert_eq!(seen.get(&AT_GID), Some(&gid), "{label} static");
+        assert_eq!(seen.get(&AT_EGID), Some(&egid), "{label} static");
+        drop(guard);
+    }
+}
+
+#[test]
+fn auxv_identity_refresh_tracks_interpreter_and_guard_clears_pending() {
+    let _lock = AUXV_TEST_LOCK.lock();
+    let argv = [String::from("script")];
+    let envp = [String::new()];
+    let initial = auxv::ExecIdentity::new(1000, 1000, 2000, 2000, false);
+    let interpreter = auxv::ExecIdentity::new(1000, 0, 2000, 2000, true);
+    let guard = auxv::begin_exec(initial);
+    auxv::refresh_exec(interpreter);
+    let seen = parsed_auxv(&build_static_linux_stack(&argv, &envp, &[0x5a; 16]));
+    assert_eq!(seen.get(&AT_SECURE), Some(&1));
+    assert_eq!(seen.get(&AT_EUID), Some(&0));
+    drop(guard);
+
+    let seen = parsed_auxv(&build_static_linux_stack(&argv, &envp, &[0x5a; 16]));
+    assert_eq!(seen.get(&AT_SECURE), Some(&0));
+    assert_eq!(seen.get(&AT_UID), Some(&0));
+    assert_eq!(seen.get(&AT_EUID), Some(&0));
+}
+
+#[test]
 fn dynamic_main_auxv_keeps_interpreter_base() {
+    let _lock = AUXV_TEST_LOCK.lock();
     let path = b"/lib64/ld-linux-x86-64.so.2\0";
     let image = image_with_interp(path);
     let info = parsed(&image);

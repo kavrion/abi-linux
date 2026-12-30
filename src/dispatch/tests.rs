@@ -107,6 +107,23 @@ fn mmap_validates_length_flags_and_the_process_table() {
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_SHARED | MAP_ANONYMOUS, 0, 0),
         Errno::EINVAL.as_i64()
     );
+    // Unknown protection bits and conflicting sharing flags are rejected.
+    assert_eq!(
+        dispatch(nr::MMAP, 0, 0x1000, 0o10, private_anon, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(
+            nr::MMAP,
+            0,
+            0x1000,
+            0o3,
+            MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS,
+            0,
+            0
+        ),
+        Errno::EINVAL.as_i64()
+    );
     // A file mapping needs a live process table to resolve fd 0.
     assert_eq!(
         dispatch(nr::MMAP, 0, 0x1000, 0o3, MAP_PRIVATE, 0, 0),
@@ -134,6 +151,10 @@ fn munmap_and_mprotect_validate_ranges_without_a_process_table() {
     assert_eq!(dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0, 0, 0, 0), 0);
     assert_eq!(
         dispatch(nr::MPROTECT, u64::MAX, 0x1000, 0, 0, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::MPROTECT, USER_BASE, 0x1000, 0x8, 0, 0, 0),
         Errno::EINVAL.as_i64()
     );
 }
@@ -728,6 +749,18 @@ fn execve_rejects_invalid_paths_before_touching_the_kernel() {
     );
     assert_eq!(
         dispatch(nr::EXECVE, USER_LIMIT, 0, 0, 0, 0, 0),
+        Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn execveat_rejects_unknown_flags_and_bad_paths() {
+    assert_eq!(
+        dispatch(nr::EXECVEAT, 0, 0, 0, 0, 1, 0),
+        Errno::EINVAL.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::EXECVEAT, 0, USER_LIMIT, 0, 0, 0, 0),
         Errno::EFAULT.as_i64()
     );
 }
@@ -1509,6 +1542,32 @@ fn metadata_syscalls_reject_invalid_user_pointers() {
 }
 
 #[test]
+fn faccessat2_validates_flags_before_reading_the_path() {
+    let at_fdcwd = at::FDCWD as i64 as u64;
+    const AT_EACCESS: u64 = 0x200;
+    const AT_SYMLINK_NOFOLLOW: u64 = at::SYMLINK_NOFOLLOW as u32 as u64;
+    const AT_EMPTY_PATH: u64 = at::EMPTY_PATH as u32 as u64;
+    assert_eq!(
+        dispatch(nr::FACCESSAT2, at_fdcwd, 0, 0, 0x400, 0, 0),
+        Errno::EINVAL.as_i64()
+    );
+    // Accepted flag combinations reach the path copy and fault on a null
+    // pointer, proving AT_EACCESS and the lookup flags are not rejected.
+    for flags in [
+        0,
+        AT_EACCESS,
+        AT_SYMLINK_NOFOLLOW,
+        AT_EMPTY_PATH,
+        AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
+    ] {
+        assert_eq!(
+            dispatch(nr::FACCESSAT2, at_fdcwd, 0, 0, flags, 0, 0),
+            Errno::EFAULT.as_i64()
+        );
+    }
+}
+
+#[test]
 fn nominal_clock_values_are_plausible() {
     for clockid in [
         CLOCK_REALTIME,
@@ -2230,6 +2289,21 @@ fn epoll_syscalls_validate_flags_operations_and_buffers() {
     assert_eq!(
         dispatch(nr::EPOLL_PWAIT2, 0, 0, 1, 0, 0, 0),
         Errno::EFAULT.as_i64()
+    );
+}
+
+#[test]
+fn compat_install_sets_linux_epoll_limit() {
+    crate::dispatch::install_kernel_hooks();
+    assert_eq!(super::LINUX_EPOLL_LIMIT, 1024);
+    assert_eq!(crate::kernel_services::fd::epoll_limit(), 1024);
+    assert_eq!(
+        crate::kernel_services::fd::validate_epoll_count(1024),
+        Ok(())
+    );
+    assert_eq!(
+        crate::kernel_services::fd::validate_epoll_count(1025),
+        Err(KernelError::InvalidArgument)
     );
 }
 

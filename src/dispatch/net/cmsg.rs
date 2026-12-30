@@ -7,7 +7,7 @@
 //! - `struct cmsghdr`: `size_t cmsg_len` (8), `int cmsg_level` (4),
 //!   `int cmsg_type` (4), total 16 bytes.
 //! - `struct ucred`: `pid_t pid` (4), `uid_t uid` (4), `gid_t gid` (4),
-//!   total 12 bytes.
+//!   total 12 bytes, encoded little-endian through [`Ucred`].
 //! - `struct timeval`/`struct timespec`: two 64-bit fields, 16 bytes.
 //! - `CMSG_LEN(12)` is 28 bytes and `CMSG_SPACE(12)` is 32 bytes.
 
@@ -16,6 +16,7 @@
 use alloc::vec::Vec;
 
 use abi_linux::structs::Ucred;
+use kavrion_abi::types::PeerCredentials;
 
 use crate::kernel_services::net::cmsg::AuxData;
 use crate::kernel_services::net::rights::SocketRights;
@@ -48,7 +49,7 @@ pub(super) const CMSG_ALIGNTO: usize = 8;
 /// Size of `struct cmsghdr` on x86_64.
 pub(super) const CMSG_HDR_LEN: usize = 16;
 /// Size of `struct ucred` on x86_64.
-pub(super) const UCRED_LEN: usize = 12;
+pub(super) const UCRED_LEN: usize = Ucred::WIRE_LEN;
 /// Size of a timestamp payload (`timeval`/`timespec`) on x86_64.
 pub(super) const TIMESTAMP_LEN: usize = 16;
 /// Size of `struct scm_timestamping`/`scm_timestamping64` on x86_64.
@@ -75,25 +76,15 @@ fn read_i32_ne(bytes: &[u8]) -> i32 {
     i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn read_u32_ne(bytes: &[u8]) -> u32 {
-    u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
 fn decode_ucred(bytes: &[u8]) -> Ucred {
-    Ucred {
-        pid: read_i32_ne(&bytes[0..4]),
-        uid: read_u32_ne(&bytes[4..8]),
-        gid: read_u32_ne(&bytes[8..12]),
-    }
+    let mut raw = [0u8; UCRED_LEN];
+    raw.copy_from_slice(&bytes[..UCRED_LEN]);
+    Ucred::from_le_bytes(&raw)
 }
 
 /// Encode a `struct ucred` payload.
 pub(super) fn encode_ucred(creds: Ucred) -> [u8; UCRED_LEN] {
-    let mut bytes = [0u8; UCRED_LEN];
-    bytes[0..4].copy_from_slice(&creds.pid.to_ne_bytes());
-    bytes[4..8].copy_from_slice(&creds.uid.to_ne_bytes());
-    bytes[8..12].copy_from_slice(&creds.gid.to_ne_bytes());
-    bytes
+    creds.to_le_bytes()
 }
 
 /// Encode a `struct timeval` timestamp payload.
@@ -232,7 +223,7 @@ impl SendControl {
     /// Convert the parsed Linux wire fields into the neutral service model.
     pub(super) fn into_aux(self) -> AuxData {
         AuxData {
-            credentials: self.credentials,
+            credentials: self.credentials.map(PeerCredentials::from),
             rights: SocketRights::from_descriptors(self.rights),
         }
     }
@@ -354,10 +345,32 @@ mod tests {
         assert_eq!(read_i32_ne(&buffer[8..12]), 1);
         assert_eq!(read_i32_ne(&buffer[12..16]), 2);
         assert_eq!(&buffer[28..32], &[0u8; 4]);
+        assert_eq!(&buffer[16..28], &credentials().to_le_bytes());
         assert_eq!(
             parse_send_control(&buffer[..written]),
             Ok(Some(credentials()))
         );
+    }
+
+    #[test]
+    fn credentials_convert_explicitly_to_and_from_neutral_peer_credentials() {
+        let wire = credentials();
+        let neutral = PeerCredentials {
+            pid: wire.pid,
+            uid: wire.uid,
+            gid: wire.gid,
+        };
+        assert_eq!(PeerCredentials::from(wire), neutral);
+        assert_eq!(Ucred::from(neutral), wire);
+
+        let mut buffer = [0u8; 32];
+        let written = {
+            let mut writer = ControlWriter::new(&mut buffer);
+            writer.put_credentials(Ucred::from(neutral));
+            writer.written()
+        };
+        let parsed = parse_send_control_full(&buffer[..written]).unwrap();
+        assert_eq!(parsed.into_aux().credentials, Some(neutral));
     }
 
     #[test]

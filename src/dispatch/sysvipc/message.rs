@@ -180,7 +180,7 @@ pub(super) fn msgsnd(
     if text.try_reserve_exact(msgsz).is_err() {
         return Err(KernelError::NoMemory);
     }
-    text.extend_from_slice(payload);
+    text.extend_from_slice(payload.as_slice());
 
     let mut state = MSG_STATE.lock();
     let Some(queue) = state.queues.get_mut(&msqid) else {
@@ -269,11 +269,12 @@ pub(super) fn try_msg_recv(
     };
     let copy_len = text.len().min(msgsz);
     let total = 8usize.checked_add(copy_len).ok_or(KernelError::Overflow)?;
-    let Some(buffer) = user_slice_mut_for(root, msgp, total) else {
+    let Some(mut buffer) = user_slice_mut_for(root, msgp, total) else {
         return Err(KernelError::Fault);
     };
-    buffer[..8].copy_from_slice(&mtype.to_le_bytes());
-    buffer[8..8 + copy_len].copy_from_slice(&text[..copy_len]);
+    buffer.as_mut_slice()[..8].copy_from_slice(&mtype.to_le_bytes());
+    buffer.as_mut_slice()[8..8 + copy_len].copy_from_slice(&text[..copy_len]);
+    buffer.commit()?;
     text.clear();
     Ok(MessageReceiveOutcome::Received(copy_len))
 }

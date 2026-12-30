@@ -93,13 +93,14 @@ fn set_uts_name(ptr: u64, len: u64, domain: bool) -> i64 {
     }
     let len = len as usize;
     let bytes = if len == 0 {
-        &[][..]
+        None
     } else {
         match super::user::user_slice(ptr, len) {
-            Some(bytes) => bytes,
+            Some(bytes) => Some(bytes),
             None => return Errno::EFAULT.as_i64(),
         }
     };
+    let bytes = bytes.as_deref().unwrap_or(&[]);
     let result = if domain {
         crate::kernel_services::process::uts::set_current_domainname(bytes)
     } else {

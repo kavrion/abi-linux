@@ -28,7 +28,7 @@ pub(crate) use crate::kernel_services::process::{is_subreaper_pid, pdeathsig_for
 mod mm;
 mod mount_api;
 mod namespace;
-mod net;
+pub(crate) mod net;
 mod poll;
 mod process;
 mod quota;
@@ -82,6 +82,9 @@ pub fn install_result_encoder() {
     crate::kernel_services::process::set_result_encoder(encode_linux_result);
 }
 
+/// Linux epoll event limit installed by this compatibility personality.
+pub(crate) const LINUX_EPOLL_LIMIT: usize = 1024;
+
 /// Install every Linux kernel hook: result encoding and ABI policy lifecycle.
 ///
 /// Boot composition calls this once when the `abi-linux` personality is
@@ -90,6 +93,8 @@ pub fn install_result_encoder() {
 pub fn install_kernel_hooks() {
     install_result_encoder();
     net::install_hooks();
+    net::install_ping_policy_hook();
+    crate::kernel_services::fd::set_epoll_limit(LINUX_EPOLL_LIMIT);
     io::install_device_policy();
     crate::kernel_services::process::set_policy_reset_hook(crate::seccomp::reset);
     crate::kernel_services::process::set_policy_inherit_hook(crate::seccomp::inherit);
@@ -177,7 +182,7 @@ use poll::{
     sys_epoll_wait, sys_poll, sys_ppoll,
 };
 use process::{
-    sys_clone, sys_execve, sys_fork, sys_getpriority, sys_getrlimit, sys_pidfd_open,
+    sys_clone, sys_execve, sys_execveat, sys_fork, sys_getpriority, sys_getrlimit, sys_pidfd_open,
     sys_pidfd_send_signal, sys_prlimit64, sys_sched_getaffinity, sys_set_tid_address,
     sys_setpriority, sys_umask, sys_vhangup, sys_wait4, sys_waitid,
 };
@@ -606,6 +611,7 @@ fn dispatch_inner(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: 
         nr::EVENTFD => sys_eventfd(a1),
         nr::EVENTFD2 => sys_eventfd2(a1, a2),
         nr::EXECVE => sys_execve(a1, a2, a3),
+        nr::EXECVEAT => sys_execveat(a1, a2, a3, a4, a5),
         nr::WAIT4 => sys_wait4(a1, a2, a3),
         nr::WAITID => sys_waitid(a1, a2, a3, a4, a5),
         nr::SCHED_YIELD => crate::kernel_services::process::yield_current(),

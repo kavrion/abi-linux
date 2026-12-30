@@ -165,6 +165,9 @@ fn openat2_resolve_flags_and_o_nofollow_enforce_containment() {
         dispatch(nr::OPENAT, AT_FDCWD, page + 0x500, nofollow, 0, 0, 0),
         Errno::ELOOP.as_i64()
     );
+    let fd = dispatch(nr::OPENAT, AT_FDCWD, page + 0x400, nofollow, 0, 0, 0);
+    assert!(fd >= 0, "O_NOFOLLOW on a regular file failed: {fd}");
+    vfs::close(fd as u64).unwrap();
     let path_nofollow = OpenFlags::PATH.bits() as u64 | OpenFlags::NOFOLLOW.bits() as u64;
     let fd = dispatch(nr::OPENAT, AT_FDCWD, page + 0x500, path_nofollow, 0, 0, 0);
     assert!(fd >= 0);

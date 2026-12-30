@@ -88,7 +88,7 @@ fn gather_payload(iov_ptr: u64, count: usize, take: usize) -> Result<Vec<u8>, Er
             continue;
         }
         let bytes = super::user::user_slice(base, take).ok_or(Errno::EFAULT)?;
-        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(bytes.as_slice());
         remaining -= take;
     }
     Ok(payload)
@@ -188,13 +188,16 @@ pub(super) fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         if take == 0 {
             continue;
         }
-        let Some(destination) = super::user::user_slice_mut(base, take) else {
+        let Some(mut destination) = super::user::user_slice_mut(base, take) else {
             return Errno::EFAULT.as_i64();
         };
         let Some(source) = buffer.get(copied..copied + take) else {
             return Errno::EFAULT.as_i64();
         };
-        destination.copy_from_slice(source);
+        destination.as_mut_slice().copy_from_slice(source);
+        if let Err(error) = destination.commit() {
+            return error.as_errno().as_i64();
+        }
         copied += take;
     }
     match i64::try_from(copied) {

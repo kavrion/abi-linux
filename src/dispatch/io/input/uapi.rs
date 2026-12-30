@@ -2,6 +2,8 @@
 
 /// Size of one Linux `input_event` on x86_64.
 pub const INPUT_EVENT_BYTES: usize = 24;
+/// Size of Linux `struct input_id`.
+pub const INPUT_ID_BYTES: usize = 8;
 /// Size of Linux `struct input_absinfo`.
 pub const INPUT_ABSINFO_BYTES: usize = 24;
 /// `EV_VERSION` reported by `EVIOCGVERSION`.
@@ -12,6 +14,44 @@ pub const FF_EFFECT_BYTES: usize = 48;
 pub const STRING_IOCTL_MAX: usize = 256;
 /// `EV_MAX` accepted by `EVIOCGBIT`.
 pub const EV_MAX: u16 = 0x1f;
+/// Linux `KEY_MAX`.
+pub const KEY_MAX: u16 = 0x2ff;
+/// Linux `ABS_MAX`.
+pub const ABS_MAX: u16 = 0x3f;
+/// Linux `ABS_CNT`.
+pub const ABS_CNT: usize = ABS_MAX as usize + 1;
+/// Linux `EV_CNT`-based event-type bitmap bytes (`BITS_TO_LONGS(0x20) * 8`).
+pub const EVENT_BITS_BYTES: usize = 8;
+/// Linux key/button capability bitmap bytes (`KEY_CNT = 0x300`).
+pub const KEY_BITS_BYTES: usize = 96;
+/// Linux relative-axis bitmap bytes (`REL_CNT = 0x10`).
+pub const REL_BITS_BYTES: usize = 8;
+/// Linux absolute-axis bitmap bytes (`ABS_CNT = 0x40`).
+pub const ABS_BITS_BYTES: usize = 8;
+/// Linux misc bitmap bytes (`MSC_CNT = 0x08`).
+pub const MSC_BITS_BYTES: usize = 8;
+/// Linux switch bitmap bytes (`SW_CNT` word-rounded).
+pub const SW_BITS_BYTES: usize = 8;
+/// Linux LED bitmap bytes (`LED_CNT = 0x10`).
+pub const LED_BITS_BYTES: usize = 8;
+/// Linux sound bitmap bytes (`SND_CNT = 0x08`).
+pub const SND_BITS_BYTES: usize = 8;
+/// Linux force-feedback bitmap bytes (`FF_CNT = 0x80`).
+pub const FF_BITS_BYTES: usize = 16;
+/// Linux input property bitmap bytes (`INPUT_PROP_CNT = 0x20`).
+pub const PROP_BITS_BYTES: usize = 8;
+/// Linux input device name buffer bytes.
+pub const NAME_MAX_BYTES: usize = 128;
+/// Linux input device physical-location buffer bytes.
+pub const PHYS_MAX_BYTES: usize = 64;
+/// Linux input device unique-id buffer bytes.
+pub const UNIQ_MAX_BYTES: usize = 64;
+/// Linux evdev multitouch slot cap used by `EVIOCGMTSLOTS` responses.
+pub const MT_SLOTS: usize = 10;
+/// Linux `ABS_MT_FIRST`.
+pub const MT_FIRST: u16 = 0x2f;
+/// Linux `ABS_MT_LAST`.
+pub const MT_LAST: u16 = 0x3d;
 /// `CLOCK_REALTIME` selector for `EVIOCSCLOCKID`.
 pub const CLOCK_REALTIME: i32 = 0;
 /// `CLOCK_MONOTONIC` selector for `EVIOCSCLOCKID`.

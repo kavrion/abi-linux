@@ -27,7 +27,7 @@ use abi_linux::ErrnoExt;
 use abi_linux::structs::Timespec;
 use kernel_core::arch::monotonic_nanos;
 
-use super::user::{read_user, user_slice, user_slice_mut, write_user_u64};
+use super::user::{read_user, validate_user_write, write_user_u64};
 use crate::kernel_services::process::ROBUST_LIST_HEAD_SIZE;
 
 mod pi;
@@ -221,7 +221,9 @@ pub(super) fn sys_set_robust_list(head: u64, len: u64) -> i64 {
     if len != ROBUST_LIST_HEAD_SIZE as u64 {
         return Errno::EINVAL.as_i64();
     }
-    if head != 0 && user_slice(head, ROBUST_LIST_HEAD_SIZE).is_none() {
+    if head != 0
+        && !crate::kernel_services::user_mem::validate_user_read(head, ROBUST_LIST_HEAD_SIZE)
+    {
         return Errno::EFAULT.as_i64();
     }
     match crate::kernel_services::process::set_current_robust_list(head, len) {
@@ -243,8 +245,8 @@ pub(super) fn sys_get_robust_list(pid: u64, head_ptr: u64, len_ptr: u64) -> i64 
     }
     if head_ptr == 0
         || len_ptr == 0
-        || user_slice_mut(head_ptr, 8).is_none()
-        || user_slice_mut(len_ptr, 8).is_none()
+        || !validate_user_write(head_ptr, 8)
+        || !validate_user_write(len_ptr, 8)
     {
         return Errno::EFAULT.as_i64();
     }

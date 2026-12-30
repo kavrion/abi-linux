@@ -12,6 +12,7 @@
 
 use kernel_core::{KernelError, KernelResult};
 
+use crate::caps::{linux_mask_to_neutral_mask_checked, neutral_mask_to_linux_mask};
 use crate::kernel_services::fs::vfs::Inode;
 use crate::kernel_services::process::{
     CapabilitySets, Credentials, ExecImage, ExecPolicy, FilePrivilege,
@@ -27,10 +28,14 @@ const VFS_CAP_REVISION_SHIFT: u32 = 24;
 const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
 /// `VFS_CAP_FLAGS_MASK`.
 const VFS_CAP_FLAGS_MASK: u32 = !VFS_CAP_REVISION_MASK;
-/// Known capability bits.
+/// Known neutral capability bits.
 const KNOWN_CAPS: u64 = CapabilitySets::ALL_KNOWN;
 
 /// Parsed `security.capability` extended attribute.
+///
+/// `permitted` and `inheritable` hold neutral KNA-1 capability masks; the
+/// Linux wire words are translated through the explicit capability conversion
+/// helpers in [`crate::caps`] at parse/encode boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileCapability {
     pub permitted: u64,
@@ -66,7 +71,7 @@ impl FileCapability {
             return Err(KernelError::InvalidArgument);
         }
         let effective = flags & VFS_CAP_FLAGS_EFFECTIVE != 0;
-        let (permitted, inheritable, rootid) = match revision {
+        let (permitted_linux, inheritable_linux, rootid) = match revision {
             1 => {
                 if data.len() != 12 {
                     return Err(KernelError::InvalidArgument);
@@ -99,6 +104,12 @@ impl FileCapability {
             }
             _ => return Err(KernelError::InvalidArgument),
         };
+        // Reject malformed capability words above CAP_LAST_CAP, then translate
+        // the Linux wire masks into the neutral capability space.
+        let permitted = linux_mask_to_neutral_mask_checked(permitted_linux)
+            .ok_or(KernelError::InvalidArgument)?;
+        let inheritable = linux_mask_to_neutral_mask_checked(inheritable_linux)
+            .ok_or(KernelError::InvalidArgument)?;
         if permitted & !KNOWN_CAPS != 0 || inheritable & !KNOWN_CAPS != 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -120,11 +131,13 @@ impl FileCapability {
             } else {
                 0
             };
+        let permitted = neutral_mask_to_linux_mask(self.permitted);
+        let inheritable = neutral_mask_to_linux_mask(self.inheritable);
         write_u32(&mut out, 0, magic);
-        write_u32(&mut out, 4, self.permitted as u32);
-        write_u32(&mut out, 8, self.inheritable as u32);
-        write_u32(&mut out, 12, (self.permitted >> 32) as u32);
-        write_u32(&mut out, 16, (self.inheritable >> 32) as u32);
+        write_u32(&mut out, 4, permitted as u32);
+        write_u32(&mut out, 8, inheritable as u32);
+        write_u32(&mut out, 12, (permitted >> 32) as u32);
+        write_u32(&mut out, 16, (inheritable >> 32) as u32);
         out
     }
 
@@ -279,6 +292,40 @@ pub fn apply_exec_credentials(
     ExecPolicy {
         privileged: image.has_privilege_markers(),
     }
+}
+
+/// Plan the Linux exec credential transition without committing it.
+///
+/// Returns the transformed credentials, the exec policy and whether the
+/// transition is a secure exec (`AT_SECURE = 1`). A transition is secure when
+/// it changes any real/effective/saved identity ID or raises a permitted or
+/// effective capability. `no_new_privs` and `MS_NOSUID` suppress the set-id and
+/// file-capability transitions, which leaves both unchanged and reports
+/// `false`.
+pub fn plan_exec_credentials(
+    creds: &Credentials,
+    image: &ExecImage,
+    no_new_privs: bool,
+) -> (Credentials, ExecPolicy, bool) {
+    let old = *creds;
+    let mut next = old;
+    let policy = apply_exec_credentials(&mut next, image, no_new_privs);
+    let secure = exec_is_secure(&old, &next);
+    (next, policy, secure)
+}
+
+fn exec_is_secure(old: &Credentials, new: &Credentials) -> bool {
+    let ids_changed = old.uid != new.uid
+        || old.euid != new.euid
+        || old.suid != new.suid
+        || old.gid != new.gid
+        || old.egid != new.egid
+        || old.sgid != new.sgid
+        || old.fsuid != new.fsuid
+        || old.fsgid != new.fsgid;
+    let caps_gained = (new.caps.permitted & !old.caps.permitted) != 0
+        || (new.caps.effective & !old.caps.effective) != 0;
+    ids_changed || caps_gained
 }
 
 #[cfg(test)]

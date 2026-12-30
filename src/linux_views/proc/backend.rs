@@ -26,6 +26,33 @@ pub(super) static BACKEND: KernelProcBackend = KernelProcBackend;
 /// Pidfd marker: `ino == PIDFD_INO_BASE | pid` (mirrors `fd/pidfd.rs`).
 const PIDFD_INO_BASE: u64 = 1 << 63;
 
+/// Apply Linux `/proc/<pid>` access rules: root/`CAP_SYS_PTRACE` bypass,
+/// non-dumpable targets deny unprivileged callers even with the same UID, and
+/// matching effective UID against the target real/effective/saved IDs is
+/// required otherwise.
+fn process_access_permitted(
+    caller: &process::Credentials,
+    target: &process::Credentials,
+    dumpable: u8,
+    writable: bool,
+) -> bool {
+    if caller.euid == 0 || caller.has_cap_effective(kavrion_abi::caps::SYS_PTRACE) {
+        return true;
+    }
+    if dumpable != 1 {
+        return false;
+    }
+    let same_uid =
+        caller.euid == target.uid || caller.euid == target.euid || caller.euid == target.suid;
+    if !same_uid {
+        return false;
+    }
+    if writable && caller.euid != target.euid && caller.euid != target.uid {
+        return false;
+    }
+    true
+}
+
 pub(super) struct KernelProcBackend;
 
 /// Install the Linux procfs backend, root view and cgroup CPU hook.
@@ -134,7 +161,13 @@ impl ProcBackend for KernelProcBackend {
 
     fn process_owner(&self, pid: u64) -> Option<(u32, u32)> {
         match process::credentials_of(pid) {
-            Ok(creds) => Some((creds.euid, creds.egid)),
+            Ok(creds) => {
+                if process::dumpable_for_pid(pid) != 1 {
+                    Some((0, 0))
+                } else {
+                    Some((creds.euid, creds.egid))
+                }
+            }
             Err(_) if pid == 1 && process::process_snapshot().iter().all(Option::is_none) => {
                 Some((0, 0))
             }
@@ -265,17 +298,14 @@ impl ProcBackend for KernelProcBackend {
     }
 
     fn ping_group_range(&self) -> Option<(u32, u32)> {
-        Some(crate::kernel_services::net::ping_group_range())
+        Some(crate::dispatch::net::ping_group_range::ping_group_range())
     }
 
     fn set_ping_group_range(&self, low: u32, high: u32) -> Option<kernel_core::KernelResult<()>> {
-        Some(crate::kernel_services::net::set_ping_group_range(low, high))
+        Some(crate::dispatch::net::ping_group_range::set_ping_group_range(low, high))
     }
 
     fn check_process_access(&self, pid: u64, writable: bool) -> kernel_core::KernelResult<()> {
-        if !process::process_table_ready() {
-            return Ok(());
-        }
         let current_pid = process::current_pid();
         let current_tgid = process::current_tgid();
         if pid == current_pid || pid == current_tgid {
@@ -287,25 +317,13 @@ impl ProcBackend for KernelProcBackend {
                 return Err(kernel_core::KernelError::PermissionDenied);
             }
         };
-        let caller = match process::current_credentials() {
-            Ok(credentials) => credentials,
-            Err(_) => {
-                return Err(kernel_core::KernelError::PermissionDenied);
-            }
-        };
-        if caller.euid == 0 || caller.caps.effective & (1u64 << kavrion_abi::caps::SYS_PTRACE) != 0
-        {
-            return Ok(());
+        let caller = process::current_credentials()
+            .unwrap_or_else(|_| process::current_credentials_or_root());
+        if process_access_permitted(&caller, &target, process::dumpable_for_pid(pid), writable) {
+            Ok(())
+        } else {
+            Err(kernel_core::KernelError::PermissionDenied)
         }
-        let same_uid =
-            caller.euid == target.uid || caller.euid == target.euid || caller.euid == target.suid;
-        if !same_uid {
-            return Err(kernel_core::KernelError::PermissionDenied);
-        }
-        if writable && caller.euid != target.euid && caller.euid != target.uid {
-            return Err(kernel_core::KernelError::PermissionDenied);
-        }
-        Ok(())
     }
 
     fn proc_stat(&self) -> Vec<u8> {
@@ -438,7 +456,115 @@ impl ProcBackend for KernelProcBackend {
         let Some(source) = crate::kernel_services::user_mem::user_slice(offset, buf.len()) else {
             return Some(Err(kernel_core::KernelError::Fault));
         };
-        buf.copy_from_slice(source);
+        buf.copy_from_slice(source.as_slice());
         Some(Ok(buf.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel_services::process::test_support as process_tests;
+    use crate::kernel_services::process::{CapabilitySets, Credentials};
+    use kernel_core::task::TaskState;
+
+    fn credentials(uid: u32) -> Credentials {
+        let mut creds = Credentials::root();
+        creds.uid = uid;
+        creds.euid = uid;
+        creds.suid = uid;
+        creds.gid = uid;
+        creds.egid = uid;
+        creds.sgid = uid;
+        creds.fsuid = uid;
+        creds.fsgid = uid;
+        creds.caps = CapabilitySets::empty();
+        creds.caps.bounding = CapabilitySets::ALL_KNOWN;
+        creds
+    }
+
+    #[test]
+    fn process_access_requires_dumpable_and_matching_credentials() {
+        let caller = credentials(1000);
+        let target = credentials(1000);
+        assert!(process_access_permitted(&caller, &target, 1, false));
+        assert!(process_access_permitted(&caller, &target, 1, true));
+
+        // Same UID is not enough once the target is non-dumpable.
+        assert!(!process_access_permitted(&caller, &target, 0, false));
+        assert!(!process_access_permitted(&caller, &target, 0, true));
+        assert!(!process_access_permitted(&caller, &target, 2, false));
+
+        // Foreign credentials are denied; SYS_PTRACE and root bypass.
+        let foreign = credentials(2000);
+        assert!(!process_access_permitted(&caller, &foreign, 1, false));
+        let mut ptrace = caller;
+        ptrace.caps.effective = 1u64 << kavrion_abi::caps::SYS_PTRACE;
+        ptrace.caps.permitted = ptrace.caps.effective;
+        assert!(process_access_permitted(&ptrace, &foreign, 0, true));
+        assert!(process_access_permitted(
+            &Credentials::root(),
+            &foreign,
+            0,
+            true
+        ));
+
+        // Writable access requires matching the effective/real target ID;
+        // matching only the saved ID authorizes read but not write.
+        let mut saved_uid_target = target;
+        saved_uid_target.uid = 2000;
+        saved_uid_target.euid = 0;
+        saved_uid_target.suid = 1000;
+        assert!(process_access_permitted(
+            &caller,
+            &saved_uid_target,
+            1,
+            false
+        ));
+        assert!(!process_access_permitted(
+            &caller,
+            &saved_uid_target,
+            1,
+            true
+        ));
+    }
+
+    #[test]
+    fn process_owner_reports_root_for_non_dumpable_process() {
+        let _table = process_tests::TABLE_TEST_LOCK.lock();
+        process_tests::clear();
+        process_tests::install(0, 4242, TaskState::Running);
+        process_tests::set_credentials(0, credentials(1000));
+        process::set_dumpable(4242, 1).unwrap();
+        assert_eq!(BACKEND.process_owner(4242), Some((1000, 1000)));
+        process::set_dumpable(4242, 0).unwrap();
+        assert_eq!(BACKEND.process_owner(4242), Some((0, 0)));
+        process::set_dumpable(4242, 1).unwrap();
+        process_tests::clear();
+    }
+
+    #[test]
+    fn backend_access_check_denies_non_dumpable_same_uid_process() {
+        let _table = process_tests::TABLE_TEST_LOCK.lock();
+        process_tests::clear();
+        process_tests::install(0, 4000, TaskState::Running);
+        process_tests::install(1, 4242, TaskState::Running);
+        process_tests::set_current(0);
+        process_tests::set_credentials(0, credentials(1000));
+        process_tests::set_credentials(1, credentials(1000));
+        process::set_dumpable(4242, 1).unwrap();
+        assert_eq!(BACKEND.check_process_access(4242, false), Ok(()));
+        assert_eq!(BACKEND.check_process_access(4242, true), Ok(()));
+        process::set_dumpable(4242, 0).unwrap();
+        assert_eq!(
+            BACKEND.check_process_access(4242, false),
+            Err(kernel_core::KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            BACKEND.check_process_access(4242, true),
+            Err(kernel_core::KernelError::PermissionDenied)
+        );
+        process::set_dumpable(4242, 1).unwrap();
+        process_tests::clear();
     }
 }

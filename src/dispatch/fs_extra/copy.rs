@@ -162,17 +162,27 @@ pub(crate) fn sys_copy_file_range(
             break;
         }
     }
+    let mut offset_error = None;
     if total > 0 || error.is_none() {
         if off_in != 0 {
-            let _ = write_offset(off_in, in_pos);
+            if let Err(errno) = write_offset(off_in, in_pos) {
+                offset_error = Some(errno);
+            }
         } else if total > 0 && set_position(slot, fd_in, in_pos).is_err() {
             error = Some(Errno::EOVERFLOW);
         }
         if off_out != 0 {
-            let _ = write_offset(off_out, out_pos);
+            if let Err(errno) = write_offset(off_out, out_pos)
+                && offset_error.is_none()
+            {
+                offset_error = Some(errno);
+            }
         } else if total > 0 && set_position(slot, fd_out, out_pos).is_err() {
             error = Some(Errno::EOVERFLOW);
         }
+    }
+    if let Some(errno) = offset_error {
+        return errno.as_i64();
     }
     match error {
         Some(errno) if total == 0 => errno.as_i64(),

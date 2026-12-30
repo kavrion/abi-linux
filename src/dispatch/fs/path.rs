@@ -5,16 +5,21 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::kernel_services::fs::mount::MountFlags;
 use crate::kernel_services::fs::path::{MAX_PATH_LEN, resolve_at};
-use crate::kernel_services::fs::vfs::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT};
+use crate::kernel_services::fs::vfs::{S_IFDIR, S_IFLNK, S_IFMT};
 use abi_linux::Errno;
 use abi_linux::caps::CAP_SYS_CHROOT;
-use abi_linux::flags::OpenFlags;
+use abi_linux::flags::{LINUX_O_EMPTYPATH, OpenFlags, open_flags_from_linux, open_flags_to_linux};
 use abi_linux::types::at;
+use kernel_core::sync::Once;
 use kernel_core::{KernelError, KernelResult};
 
+use crate::kernel_services::pty::DevPathPolicy;
+use crate::kernel_services::vfs::{MagicPathResolution, NamespaceTarget};
+
 use super::super::user::{user_cstr, user_slice_mut};
+
+static PATH_HOOKS: Once = Once::new();
 
 fn pop_path_component(current: &mut String, root: &str) {
     if current == root || current == "/" {
@@ -76,6 +81,7 @@ pub(crate) fn violates_nosymfollow(raw: &str, base: &str, root: &str) -> bool {
 /// the upper half is zero. Linux syscalls receive an `int`; emulate the same
 /// sign extension before comparing or using the low 32 bits as an fd.
 pub(crate) fn decode_dirfd(value: u64) -> i64 {
+    ensure_hooks();
     i64::from(value as u32 as i32)
 }
 
@@ -86,6 +92,125 @@ pub(crate) fn decode_dirfd(value: u64) -> i64 {
 /// `chroot` the path is anchored at the process root with
 /// [`crate::kernel_services::vfs::resolve_root_path`] and the canonical global path is
 /// returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxNamespaceMagic {
+    Current,
+    Pid(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxNamespaceKind {
+    Mount,
+    Uts,
+}
+
+const LINUX_PTY_MASTERS: &[&str] = &["/dev/ptmx", "/dev/pts/ptmx"];
+const LINUX_PTY_SLAVES: &str = "/dev/pts/";
+const LINUX_CONTROLLING_TTY: &str = "/dev/tty";
+const LINUX_STDIO_ALIASES: &[(&str, u64)] =
+    &[("/dev/stdin", 0), ("/dev/stdout", 1), ("/dev/stderr", 2)];
+const LINUX_FD_ALIAS_PREFIX: &str = "/dev/fd/";
+
+const LINUX_DEV_PATH_POLICY: DevPathPolicy = DevPathPolicy {
+    pty_masters: LINUX_PTY_MASTERS,
+    pty_slaves: Some(LINUX_PTY_SLAVES),
+    controlling_tty: Some(LINUX_CONTROLLING_TTY),
+    stdio_aliases: LINUX_STDIO_ALIASES,
+    fd_alias_prefix: Some(LINUX_FD_ALIAS_PREFIX),
+    extra_fd_alias: Some(parse_linux_proc_fd_alias),
+};
+
+fn parse_linux_proc_ns(path: &str) -> Option<(LinuxNamespaceMagic, LinuxNamespaceKind)> {
+    let position = path.rfind("/proc/")?;
+    let rest = &path[position + 6..];
+    let mut parts = rest.split('/');
+    let pid = parts.next()?;
+    if parts.next()? != "ns" {
+        return None;
+    }
+    let kind = match parts.next()? {
+        "mnt" => LinuxNamespaceKind::Mount,
+        "uts" => LinuxNamespaceKind::Uts,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let magic = if pid == "self" || pid == "thread-self" {
+        LinuxNamespaceMagic::Current
+    } else {
+        let pid = pid.parse::<u64>().ok()?;
+        if pid == 0 {
+            return None;
+        }
+        LinuxNamespaceMagic::Pid(pid)
+    };
+    Some((magic, kind))
+}
+
+fn linux_magic_path(path: &str) -> Option<KernelResult<MagicPathResolution>> {
+    let (magic, kind) = parse_linux_proc_ns(path)?;
+    let target = match magic {
+        LinuxNamespaceMagic::Current => match kind {
+            LinuxNamespaceKind::Mount => {
+                NamespaceTarget::Mount(crate::kernel_services::vfs::current_reference())
+            }
+            LinuxNamespaceKind::Uts => {
+                NamespaceTarget::Uts(crate::kernel_services::process::uts::current_reference())
+            }
+        },
+        LinuxNamespaceMagic::Pid(pid) => {
+            let Some(info) = crate::kernel_services::process::process_info(pid) else {
+                return Some(Err(KernelError::NotFound));
+            };
+            match kind {
+                LinuxNamespaceKind::Mount => NamespaceTarget::Mount(
+                    crate::kernel_services::vfs::reference_for_slot(info.slot),
+                ),
+                LinuxNamespaceKind::Uts => NamespaceTarget::Uts(
+                    crate::kernel_services::process::uts::reference_for_slot(info.slot),
+                ),
+            }
+        }
+    };
+    let kind_name = match kind {
+        LinuxNamespaceKind::Mount => "mnt",
+        LinuxNamespaceKind::Uts => "uts",
+    };
+    let link = format!("{kind_name}:[{}]", target.id()).into_bytes();
+    Some(Ok(MagicPathResolution { target, link }))
+}
+
+fn parse_linux_proc_fd_alias(logical: &str, current_pid: u64) -> Option<u64> {
+    let rest = logical.strip_prefix("/proc/")?;
+    let mut parts = rest.split('/');
+    let pid = parts.next()?;
+    if parts.next()? != "fd" {
+        return None;
+    }
+    let number = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let current = match pid {
+        "self" | "thread-self" => true,
+        _ => pid.parse::<u64>().ok()? == current_pid,
+    };
+    if !current || number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse::<u64>().ok()
+}
+
+pub(super) fn install_hooks() {
+    crate::kernel_services::vfs::set_magic_path_hook(linux_magic_path);
+    crate::kernel_services::pty::set_dev_path_policy(LINUX_DEV_PATH_POLICY);
+}
+
+pub(super) fn ensure_hooks() {
+    PATH_HOOKS.call_once(install_hooks);
+}
+
 /// Return the global magic path for `/proc/self/fd/N`-style opens.
 ///
 /// The procfs `fd` entries are ordinary symlinks whose target text is a
@@ -93,6 +218,7 @@ pub(crate) fn decode_dirfd(value: u64) -> i64 {
 /// descriptor instead of following that text. `resolve_root_path` therefore
 /// preserves a synthetic magic path and `fd_open` performs the duplication.
 fn magic_proc_fd_path(root: &str, cwd: &str, path: &str) -> Option<String> {
+    ensure_hooks();
     let logical_cwd = if root == "/" {
         String::from(cwd)
     } else {
@@ -117,11 +243,41 @@ fn magic_proc_fd_path(root: &str, cwd: &str, path: &str) -> Option<String> {
     Some(format!("{prefix}{logical}"))
 }
 
+fn proc_fd_recorded_target(root: &str, cwd: &str, path: &str) -> Option<String> {
+    ensure_hooks();
+    let logical_cwd = if root == "/" {
+        String::from(cwd)
+    } else {
+        crate::kernel_services::vfs::root_relative_global(root, cwd).ok()?
+    };
+    let logical = if path.starts_with('/') {
+        crate::kernel_services::fs::path::normalize(path).ok()?
+    } else {
+        crate::kernel_services::fs::path::resolve_at(&logical_cwd, path).ok()?
+    };
+    let fd = crate::kernel_services::fd::parse_proc_fd_path(
+        &logical,
+        crate::kernel_services::process::current_pid(),
+    )?;
+    let slot = crate::kernel_services::process::current_resource_slot()
+        .or_else(crate::kernel_services::process::current_index)
+        .unwrap_or(0);
+    crate::kernel_services::fd::fd_recorded_path(slot, fd)
+        .ok()
+        .flatten()
+}
+
 fn resolve_path_with(path: &str, follow_final: bool) -> KernelResult<String> {
+    ensure_hooks();
     let cwd = crate::kernel_services::process::current_cwd();
     let root = crate::kernel_services::process::current_fs_root();
-    if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
-        return Ok(magic);
+    if follow_final {
+        if let Some(target) = proc_fd_recorded_target(root.as_str(), cwd.as_str(), path) {
+            return Ok(target);
+        }
+        if let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
+            return Ok(magic);
+        }
     }
     if violates_nosymfollow(path, cwd.as_str(), root.as_str()) {
         return Err(KernelError::SymlinkLoop);
@@ -184,6 +340,7 @@ pub(crate) fn resolve_dirfd_nofollow(dirfd: i64, path: &str) -> Result<String, E
 }
 
 fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<String, Errno> {
+    ensure_hooks();
     let dirfd = i64::from(dirfd as u32 as i32);
     if path.is_empty() {
         return Err(Errno::ENOENT);
@@ -194,8 +351,13 @@ fn resolve_dirfd_with(dirfd: i64, path: &str, follow_final: bool) -> Result<Stri
         if violates_nosymfollow(path, root.as_str(), root.as_str()) {
             return Err(Errno::ELOOP);
         }
-        if follow_final && let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
-            return Ok(magic);
+        if follow_final {
+            if let Some(target) = proc_fd_recorded_target(root.as_str(), cwd.as_str(), path) {
+                return Ok(target);
+            }
+            if let Some(magic) = magic_proc_fd_path(root.as_str(), cwd.as_str(), path) {
+                return Ok(magic);
+            }
         }
         if root.as_str() == "/" {
             return crate::kernel_services::fs::path::normalize(path)
@@ -254,11 +416,17 @@ pub(crate) fn sys_getcwd(ptr: u64, size: u64) -> i64 {
     if size < needed {
         return Errno::ERANGE.as_i64();
     }
-    let Some(buffer) = user_slice_mut(ptr, needed) else {
+    let Some(mut buffer) = user_slice_mut(ptr, needed) else {
         return Errno::EFAULT.as_i64();
     };
-    buffer[..bytes.len()].copy_from_slice(bytes);
-    buffer[bytes.len()] = 0;
+    {
+        let slice = buffer.as_mut_slice();
+        slice[..bytes.len()].copy_from_slice(bytes);
+        slice[bytes.len()] = 0;
+    }
+    if let Err(error) = buffer.commit() {
+        return error.as_errno().as_i64();
+    }
     i64::try_from(needed).unwrap_or(i64::MAX)
 }
 
@@ -513,10 +681,13 @@ pub(crate) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i6
     if count == 0 {
         return 0;
     }
-    let Some(buffer) = user_slice_mut(buf, count) else {
+    let Some(mut buffer) = user_slice_mut(buf, count) else {
         return Errno::EFAULT.as_i64();
     };
-    buffer.copy_from_slice(&target[..count]);
+    buffer.as_mut_slice().copy_from_slice(&target[..count]);
+    if let Err(error) = buffer.commit() {
+        return error.as_errno().as_i64();
+    }
     match i64::try_from(count) {
         Ok(count) => count,
         Err(_) => Errno::EOVERFLOW.as_i64(),
@@ -528,8 +699,13 @@ pub(crate) fn sys_readlinkat(dirfd: u64, ptr: u64, buf: u64, bufsize: u64) -> i6
 /// Linux implements `creat` as `open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)`;
 /// routing through [`sys_openat`] applies the same validation and umask.
 pub(crate) fn sys_creat(ptr: u64, mode: u64) -> i64 {
-    let flags = OpenFlags::CREAT.bits() | OpenFlags::WRONLY.bits() | OpenFlags::TRUNC.bits();
-    sys_openat(at::FDCWD as i64, ptr, u64::from(flags), mode)
+    let flags = OpenFlags::CREAT | OpenFlags::WRONLY | OpenFlags::TRUNC;
+    sys_openat(
+        at::FDCWD as i64,
+        ptr,
+        u64::from(open_flags_to_linux(flags)),
+        mode,
+    )
 }
 
 /// `openat(dirfd, path, flags, mode)`.
@@ -547,14 +723,33 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         return Errno::EINVAL.as_i64();
     };
     let mode = super::masked_mode(mode);
-    let flags = OpenFlags(flags);
-    if flags.bits() & 0o3 == 0o3 {
-        return Errno::EINVAL.as_i64();
-    }
+    let empty_path_allowed = flags & LINUX_O_EMPTYPATH != 0;
+    let flags = match open_flags_from_linux(flags & !LINUX_O_EMPTYPATH) {
+        Some(flags) => flags,
+        None => return Errno::EINVAL.as_i64(),
+    };
     let path = match user_cstr(ptr, MAX_PATH_LEN) {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
+    if path.is_empty() {
+        if !empty_path_allowed {
+            return Errno::ENOENT.as_i64();
+        }
+        if flags.contains(OpenFlags::CREAT) || flags.contains(OpenFlags::TMPFILE) {
+            return Errno::ENOENT.as_i64();
+        }
+        let Ok(fd) = u64::try_from(dirfd) else {
+            return Errno::EBADF.as_i64();
+        };
+        let slot = crate::kernel_services::process::current_resource_slot()
+            .or_else(crate::kernel_services::process::current_index)
+            .unwrap_or(0);
+        return match crate::kernel_services::fd::fd_reopen(slot, fd, flags, mode) {
+            Ok(new_fd) => i64::try_from(new_fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
     let resolved = if flags.contains(OpenFlags::NOFOLLOW) {
         resolve_dirfd_nofollow(dirfd, &path)
     } else {
@@ -564,28 +759,143 @@ pub(crate) fn sys_openat(dirfd: i64, ptr: u64, flags: u64, mode: u64) -> i64 {
         Ok(path) => path,
         Err(errno) => return errno.as_i64(),
     };
-    // O_NOFOLLOW on a real symlink is ELOOP, except O_PATH (which opens the
-    // link itself) and O_CREAT|O_EXCL (which reports EEXIST).
-    if flags.contains(OpenFlags::NOFOLLOW)
-        && !flags.contains(OpenFlags::PATH)
-        && let Ok(meta) = crate::kernel_services::vfs::lstat_path(&absolute)
-        && meta.mode & S_IFMT == S_IFLNK
-    {
-        if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
-            return Errno::EEXIST.as_i64();
-        }
-        return Errno::ELOOP.as_i64();
-    }
-    if crate::kernel_services::vfs::mount_flags_for_path(&absolute).contains(MountFlags::NODEV)
-        && let Ok(meta) = crate::kernel_services::vfs::stat_path(&absolute)
-    {
-        let kind = meta.mode & S_IFMT;
-        if kind == S_IFCHR || kind == S_IFBLK {
-            return Errno::EACCES.as_i64();
-        }
-    }
+    // O_NOFOLLOW and nodev enforcement happen atomically inside the VFS walk
+    // and open path; no lstat precheck is performed here.
     match crate::kernel_services::vfs::open(&absolute, flags, mode) {
         Ok(fd) => i64::try_from(fd).unwrap_or(Errno::EOVERFLOW.as_i64()),
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel_services::process::Credentials;
+    use crate::kernel_services::process::test_support::{self, TABLE_TEST_LOCK};
+    use crate::kernel_services::vfs::{self, TEST_LOCK};
+    use kernel_core::task::TaskState;
+
+    #[test]
+    fn linux_magic_parser_recognizes_namespace_paths() {
+        assert_eq!(
+            parse_linux_proc_ns("/proc/self/ns/mnt"),
+            Some((LinuxNamespaceMagic::Current, LinuxNamespaceKind::Mount))
+        );
+        assert_eq!(
+            parse_linux_proc_ns("/mnt/proc/thread-self/ns/uts"),
+            Some((LinuxNamespaceMagic::Current, LinuxNamespaceKind::Uts))
+        );
+        assert_eq!(
+            parse_linux_proc_ns("/proc/101/ns/mnt"),
+            Some((LinuxNamespaceMagic::Pid(101), LinuxNamespaceKind::Mount))
+        );
+        assert_eq!(parse_linux_proc_ns("/proc/0/ns/mnt"), None);
+        assert_eq!(parse_linux_proc_ns("/proc/self/ns/net"), None);
+        assert_eq!(parse_linux_proc_ns("/proc/self/ns/mnt/extra"), None);
+        assert_eq!(parse_linux_proc_ns("/proc/self/fd/3"), None);
+    }
+
+    #[test]
+    fn linux_proc_fd_alias_parser_handles_current_process() {
+        assert_eq!(parse_linux_proc_fd_alias("/proc/self/fd/3", 100), Some(3));
+        assert_eq!(
+            parse_linux_proc_fd_alias("/proc/thread-self/fd/4", 100),
+            Some(4)
+        );
+        assert_eq!(parse_linux_proc_fd_alias("/proc/100/fd/5", 100), Some(5));
+        assert_eq!(parse_linux_proc_fd_alias("/proc/101/fd/5", 100), None);
+        assert_eq!(parse_linux_proc_fd_alias("/proc/self/fd/x", 100), None);
+        assert_eq!(parse_linux_proc_fd_alias("/proc/self/fd/", 100), None);
+        assert_eq!(parse_linux_proc_fd_alias("/proc/self/fd/1/2", 100), None);
+        assert_eq!(parse_linux_proc_fd_alias("/dev/fd/1", 100), None);
+    }
+
+    #[test]
+    fn linux_dev_policy_installs_path_aliases() {
+        let _lock = TEST_LOCK.lock();
+        install_hooks();
+        assert_eq!(
+            crate::kernel_services::pty::classify_path("/dev/ptmx"),
+            Some(crate::kernel_services::pty::PtyPath::Master)
+        );
+        assert_eq!(
+            crate::kernel_services::pty::classify_path("/dev/pts/ptmx"),
+            Some(crate::kernel_services::pty::PtyPath::Master)
+        );
+        assert_eq!(
+            crate::kernel_services::pty::classify_path("/dev/pts/12"),
+            Some(crate::kernel_services::pty::PtyPath::Slave(12))
+        );
+        assert_eq!(
+            crate::kernel_services::pty::parse_fd_alias("/dev/stdin", 100),
+            Some(0)
+        );
+        assert_eq!(
+            crate::kernel_services::pty::parse_fd_alias("/dev/fd/7", 100),
+            Some(7)
+        );
+        assert_eq!(
+            crate::kernel_services::pty::parse_fd_alias("/proc/self/fd/8", 100),
+            Some(8)
+        );
+        assert!(crate::kernel_services::pty::is_controlling_tty("/dev/tty"));
+    }
+
+    #[test]
+    fn installed_magic_hook_resolves_and_formats_namespace_entries() {
+        let _lock = TEST_LOCK.lock();
+        let _table = TABLE_TEST_LOCK.lock();
+        install_hooks();
+        vfs::init().unwrap();
+        vfs::fd_close_all(0);
+        test_support::clear();
+        vfs::reset_namespaces();
+        crate::kernel_services::process::uts::reset_namespaces();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::install(1, 101, TaskState::Running);
+        test_support::set_credentials(0, Credentials::root());
+        test_support::set_current(0);
+        vfs::fd_init(0).unwrap();
+
+        let mnt = vfs::readlink("/proc/101/ns/mnt").unwrap();
+        assert!(mnt.starts_with(b"mnt:["));
+        let uts = vfs::readlink("/proc/self/ns/uts").unwrap();
+        assert!(uts.starts_with(b"uts:["));
+        let meta = vfs::stat_path("/proc/self/ns/mnt").unwrap();
+        assert_eq!(
+            meta.mode & crate::kernel_services::fs::vfs::S_IFMT,
+            crate::kernel_services::fs::vfs::S_IFLNK
+        );
+        assert_eq!(
+            meta.size,
+            vfs::readlink("/proc/self/ns/mnt").unwrap().len() as u64
+        );
+        match vfs::namespace_magic_ref("/proc/99999/ns/mnt") {
+            Some(Err(error)) => assert_eq!(error, KernelError::NotFound),
+            _ => panic!("missing pid must report NotFound"),
+        }
+        assert!(vfs::namespace_magic_ref("/proc/self/fd/3").is_none());
+        assert_eq!(
+            magic_proc_fd_path("/", "/", "/dev/stdin"),
+            Some(String::from("/dev/stdin"))
+        );
+        assert_eq!(
+            magic_proc_fd_path("/", "/", "/proc/self/fd/0"),
+            Some(String::from("/proc/self/fd/0"))
+        );
+        assert_eq!(
+            magic_proc_fd_path("/", "/", "/proc/thread-self/fd/0"),
+            Some(String::from("/proc/thread-self/fd/0"))
+        );
+        let current_pid = crate::kernel_services::process::current_pid();
+        let pid_path = format!("/proc/{current_pid}/fd/0");
+        assert_eq!(magic_proc_fd_path("/", "/", &pid_path), Some(pid_path));
+        assert_eq!(magic_proc_fd_path("/", "/", "/proc/self/fd/99"), None);
+
+        vfs::reset_namespaces();
+        crate::kernel_services::process::uts::reset_namespaces();
+        test_support::clear();
+        vfs::fd_close_all(0);
+        let _ = vfs::fd_init(0);
     }
 }

@@ -11,7 +11,7 @@ pub(crate) fn read_user<T: Copy>(ptr: u64) -> Result<T, Errno> {
     crate::kernel_services::user_mem::read_user::<T>(ptr).map_err(Errno::from)
 }
 
-pub(crate) fn write_user<T>(ptr: u64, value: T) -> i64 {
+pub(crate) fn write_user<T: Copy>(ptr: u64, value: T) -> i64 {
     match crate::kernel_services::user_mem::write_user(ptr, value) {
         Ok(()) => 0,
         Err(error) => Errno::from(error).as_i64(),
@@ -58,7 +58,10 @@ pub(crate) fn read_user_u64(ptr: u64) -> Result<u64, Errno> {
     crate::kernel_services::user_mem::read_user_u64(ptr).map_err(Errno::from)
 }
 
-pub(crate) fn user_slice(ptr: u64, len: usize) -> Option<&'static [u8]> {
+pub(crate) fn user_slice(
+    ptr: u64,
+    len: usize,
+) -> Option<crate::kernel_services::user_mem::UserRead> {
     crate::kernel_services::user_mem::user_slice(ptr, len)
 }
 
@@ -67,11 +70,14 @@ pub(crate) fn user_slice_for(
     root: kernel_core::mem::Frame,
     ptr: u64,
     len: usize,
-) -> Option<&'static [u8]> {
+) -> Option<crate::kernel_services::user_mem::UserRead> {
     crate::kernel_services::user_mem::user_slice_for(root, ptr, len)
 }
 
-pub(crate) fn user_slice_mut(ptr: u64, len: usize) -> Option<&'static mut [u8]> {
+pub(crate) fn user_slice_mut(
+    ptr: u64,
+    len: usize,
+) -> Option<crate::kernel_services::user_mem::UserWrite> {
     crate::kernel_services::user_mem::user_slice_mut(ptr, len)
 }
 
@@ -80,6 +86,15 @@ pub(crate) fn user_slice_mut_for(
     root: kernel_core::mem::Frame,
     ptr: u64,
     len: usize,
-) -> Option<&'static mut [u8]> {
+) -> Option<crate::kernel_services::user_mem::UserWrite> {
     crate::kernel_services::user_mem::user_slice_mut_for(root, ptr, len)
+}
+
+pub(crate) fn validate_user_write(ptr: u64, len: usize) -> bool {
+    crate::kernel_services::user_mem::validate_user_write(ptr, len)
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_user_write_for(root: kernel_core::mem::Frame, ptr: u64, len: usize) -> bool {
+    crate::kernel_services::user_mem::validate_user_write_for(root, ptr, len)
 }

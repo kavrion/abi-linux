@@ -451,7 +451,7 @@ fn setgroups_in(creds: &mut Credentials, size: u64, list: u64) -> Result<(), Err
 fn read_group_list(size: usize, list: u64) -> Result<[u32; MAX_GROUPS], Errno> {
     let bytes = user_slice(list, size * 4).ok_or(Errno::EFAULT)?;
     let mut groups = [0u32; MAX_GROUPS];
-    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    for (index, chunk) in bytes.as_slice().as_chunks::<4>().0.iter().enumerate() {
         groups[index] = u32::from_le_bytes(*chunk);
     }
     Ok(groups)
@@ -470,10 +470,11 @@ fn getgroups_in(creds: &Credentials, size: u64, list: u64) -> Result<u32, Errno>
     if count == 0 {
         return Ok(0);
     }
-    let buffer = user_slice_mut(list, count * 4).ok_or(Errno::EFAULT)?;
+    let mut buffer = user_slice_mut(list, count * 4).ok_or(Errno::EFAULT)?;
     for (index, group) in creds.groups().iter().enumerate() {
-        buffer[index * 4..index * 4 + 4].copy_from_slice(&group.to_le_bytes());
+        buffer.as_mut_slice()[index * 4..index * 4 + 4].copy_from_slice(&group.to_le_bytes());
     }
+    buffer.commit().map_err(|_| Errno::EFAULT)?;
     u32::try_from(count).map_err(|_| Errno::EINVAL)
 }
 

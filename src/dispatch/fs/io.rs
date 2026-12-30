@@ -184,11 +184,14 @@ pub(crate) fn sys_getdents_common(fd: u64, ptr: u64, len: u64, classic: bool) ->
     if len == 0 {
         return Errno::EINVAL.as_i64();
     }
-    let Some(buffer) = user_slice_mut(ptr, len) else {
+    let Some(mut buffer) = user_slice_mut(ptr, len) else {
         return Errno::EFAULT.as_i64();
     };
-    match getdents_cached(active_slot(), fd, buffer, classic) {
-        Ok(written) => written as i64,
+    match getdents_cached(active_slot(), fd, buffer.as_mut_slice(), classic) {
+        Ok(written) => match buffer.commit() {
+            Ok(()) => written as i64,
+            Err(error) => error.as_errno().as_i64(),
+        },
         Err(error) => error.as_errno().as_i64(),
     }
 }
@@ -344,7 +347,7 @@ pub(crate) fn sys_pwrite64(fd: u64, ptr: u64, count: u64, offset: u64) -> i64 {
     let Some(bytes) = user_slice(ptr, count) else {
         return Errno::EFAULT.as_i64();
     };
-    match crate::kernel_services::fd::pwrite(fd, bytes, offset) {
+    match crate::kernel_services::fd::pwrite(fd, bytes.as_slice(), offset) {
         Ok(written) => written as i64,
         Err(error) => error.as_errno().as_i64(),
     }
@@ -386,16 +389,19 @@ pub(crate) fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: u64) -> i64
         let Ok(len) = usize::try_from(len) else {
             return Errno::EINVAL.as_i64();
         };
-        let Some(buffer) = user_slice_mut(base, len) else {
+        let Some(mut buffer) = user_slice_mut(base, len) else {
             return Errno::EFAULT.as_i64();
         };
         let Some(position) = offset.checked_add(total) else {
             return Errno::EOVERFLOW.as_i64();
         };
-        let read = match crate::kernel_services::fd::pread(fd, buffer, position) {
+        let read = match crate::kernel_services::fd::pread(fd, buffer.as_mut_slice(), position) {
             Ok(read) => read,
             Err(error) => return error.as_errno().as_i64(),
         };
+        if let Err(error) = buffer.commit() {
+            return error.as_errno().as_i64();
+        }
         total = match total.checked_add(read as u64) {
             Some(total) => total,
             None => return Errno::EOVERFLOW.as_i64(),
@@ -449,7 +455,7 @@ pub(crate) fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: u64) -> i6
         let Some(position) = offset.checked_add(total) else {
             return Errno::EOVERFLOW.as_i64();
         };
-        let written = match crate::kernel_services::fd::pwrite(fd, bytes, position) {
+        let written = match crate::kernel_services::fd::pwrite(fd, bytes.as_slice(), position) {
             Ok(written) => written,
             Err(error) => return error.as_errno().as_i64(),
         };

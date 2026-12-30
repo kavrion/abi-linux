@@ -408,3 +408,254 @@ fn security_capability_persists_on_ext4_across_remount() {
     let _ = std::fs::remove_dir_all(&dir);
     cleanup();
 }
+
+#[test]
+fn xattr_permissions_and_o_path_are_enforced() {
+    let _vfs_lock = TEST_LOCK.lock();
+    let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    let path = page;
+    let name = page + 0x100;
+    let name2 = page + 0x130;
+    let val = page + 0x160;
+    write_bytes(page, 0x000, b"/xattr-perm\0");
+    write_bytes(page, 0x100, b"user.alpha\0");
+    write_bytes(page, 0x130, b"user.beta\0");
+    write_bytes(page, 0x160, b"value");
+    let _ = vfs::unlink("/xattr-perm");
+    let file = vfs::open(
+        "/xattr-perm",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    vfs::close(file).unwrap();
+    assert_eq!(dispatch(nr::SETXATTR, path, name, val, 5, 0, 0), 0);
+
+    let opath = vfs::open("/xattr-perm", OpenFlags::PATH, Mode::new(0)).unwrap();
+    assert_eq!(
+        dispatch(nr::FGETXATTR, opath, name, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FSETXATTR, opath, name2, val, 5, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FLISTXATTR, opath, 0, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::FREMOVEXATTR, opath, name, 0, 0, 0, 0),
+        Errno::EBADF.as_i64()
+    );
+    vfs::close(opath).unwrap();
+
+    test_support::set_credentials(0, nonroot_with(&[]));
+    assert_eq!(
+        dispatch(nr::GETXATTR, path, name, 0, 0, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::LISTXATTR, path, 0, 0, 0, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::SETXATTR, path, name2, val, 5, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::REMOVEXATTR, path, name, 0, 0, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+
+    test_support::set_credentials(0, Credentials::root());
+    vfs::chmod("/xattr-perm", Mode::new(0o222)).unwrap();
+    test_support::set_credentials(0, nonroot_with(&[]));
+    assert_eq!(dispatch(nr::SETXATTR, path, name2, val, 5, 0, 0), 0);
+    assert_eq!(
+        dispatch(nr::GETXATTR, path, name2, 0, 0, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::LISTXATTR, path, 0, 0, 0, 0, 0),
+        Errno::EACCES.as_i64()
+    );
+    assert_eq!(dispatch(nr::REMOVEXATTR, path, name2, 0, 0, 0, 0), 0);
+
+    test_support::set_credentials(0, Credentials::root());
+    vfs::chown("/xattr-perm", 1000, 1000).unwrap();
+    vfs::chmod("/xattr-perm", Mode::new(0o400)).unwrap();
+    test_support::set_credentials(0, nonroot_with(&[]));
+    assert_eq!(dispatch(nr::SETXATTR, path, name2, val, 5, 0, 0), 0);
+    assert_eq!(dispatch(nr::GETXATTR, path, name2, 0, 0, 0, 0), 5);
+    assert_eq!(dispatch(nr::LISTXATTR, path, 0, 0, 0, 0, 0), 21);
+    assert_eq!(dispatch(nr::REMOVEXATTR, path, name, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(nr::REMOVEXATTR, path, name2, 0, 0, 0, 0), 0);
+
+    test_support::set_credentials(0, Credentials::root());
+    let _ = vfs::unlink("/xattr-perm");
+    cleanup();
+}
+
+#[test]
+fn l_xattr_variants_do_not_follow_final_symlink() {
+    let _vfs_lock = TEST_LOCK.lock();
+    let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    let link_path = page;
+    let target_path = page + 0x040;
+    let link_name = page + 0x100;
+    let target_name = page + 0x130;
+    let val = page + 0x160;
+    let out = page + 0x200;
+    write_bytes(page, 0x000, b"/xattr-link\0");
+    write_bytes(page, 0x040, b"/xattr-target\0");
+    write_bytes(page, 0x100, b"user.link\0");
+    write_bytes(page, 0x130, b"user.target\0");
+    write_bytes(page, 0x160, b"symlink");
+    let _ = vfs::unlink("/xattr-link");
+    let _ = vfs::unlink("/xattr-target");
+    let file = vfs::open(
+        "/xattr-target",
+        OpenFlags::CREAT | OpenFlags::RDWR,
+        Mode::new(0o644),
+    )
+    .unwrap();
+    vfs::close(file).unwrap();
+    vfs::symlink("/xattr-target", "/xattr-link").unwrap();
+
+    assert_eq!(
+        dispatch(nr::LSETXATTR, link_path, link_name, val, 7, 0, 0),
+        0
+    );
+    assert_eq!(
+        dispatch(nr::LGETXATTR, link_path, link_name, out, 7, 0, 0),
+        7
+    );
+    assert_eq!(read_bytes(page, 0x200, 7), b"symlink");
+    assert_eq!(
+        dispatch(nr::GETXATTR, link_path, link_name, 0, 0, 0, 0),
+        Errno::ENODATA.as_i64()
+    );
+    assert_eq!(dispatch(nr::LLISTXATTR, link_path, out, 32, 0, 0, 0), 10);
+    assert_eq!(read_bytes(page, 0x200, 10), b"user.link\0");
+
+    assert_eq!(
+        dispatch(nr::SETXATTR, target_path, target_name, val, 7, 0, 0),
+        0
+    );
+    assert_eq!(
+        dispatch(nr::LGETXATTR, link_path, target_name, 0, 0, 0, 0),
+        Errno::ENODATA.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::LREMOVEXATTR, link_path, link_name, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        dispatch(nr::LGETXATTR, link_path, link_name, 0, 0, 0, 0),
+        Errno::ENODATA.as_i64()
+    );
+    assert_eq!(
+        dispatch(nr::GETXATTR, target_path, target_name, 0, 0, 0, 0),
+        7
+    );
+
+    let _ = vfs::unlink("/xattr-link");
+    let _ = vfs::unlink("/xattr-target");
+    cleanup();
+}
+
+#[test]
+fn hard_link_rejects_file_capability_source_for_non_owner() {
+    let _vfs_lock = TEST_LOCK.lock();
+    let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    let target = page;
+    let link = page + 0x040;
+    let name = page + 0x100;
+    let value_ptr = page + 0x160;
+    write_bytes(page, 0x000, b"/caps-file\0");
+    write_bytes(page, 0x040, b"/caps-link\0");
+    write_bytes(page, 0x100, b"security.capability\0");
+    let value = v2_value(1 << CAP_SYS_ADMIN, 0, true);
+    write_bytes(page, 0x160, &value);
+    let _ = vfs::unlink("/caps-link");
+    assert_eq!(
+        dispatch(
+            nr::SETXATTR,
+            target,
+            name,
+            value_ptr,
+            value.len() as u64,
+            0,
+            0
+        ),
+        0
+    );
+    vfs::chmod("/caps-file", Mode::new(0o666)).unwrap();
+    let at_fdcwd = abi_linux::types::at::FDCWD as i64 as u64;
+    test_support::set_credentials(0, nonroot_with(&[]));
+    assert_eq!(
+        dispatch(nr::LINKAT, at_fdcwd, target, at_fdcwd, link, 0, 0),
+        Errno::EPERM.as_i64()
+    );
+    test_support::set_credentials(0, Credentials::root());
+    assert_eq!(
+        dispatch(nr::LINKAT, at_fdcwd, target, at_fdcwd, link, 0, 0),
+        0
+    );
+    vfs::unlink("/caps-link").unwrap();
+    cleanup();
+}
+
+#[test]
+fn xattr_through_proc_self_fd_resolves_recorded_inode_path() {
+    let _vfs_lock = TEST_LOCK.lock();
+    let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+    setup();
+    let page = scratch_page();
+    let fd = vfs::open("/caps-file", OpenFlags::PATH, Mode::new(0)).unwrap();
+    let proc_path = alloc::format!("/proc/self/fd/{fd}\0");
+    write_bytes(page, 0x000, proc_path.as_bytes());
+    write_bytes(page, 0x080, b"user.note\0");
+    write_bytes(page, 0x0c0, b"hello");
+    assert_eq!(
+        dispatch(nr::SETXATTR, page, page + 0x080, page + 0x0c0, 5, 0, 0),
+        0
+    );
+    write_bytes(page, 0x100, b"/caps-file\0");
+    assert_eq!(
+        dispatch(
+            nr::GETXATTR,
+            page + 0x100,
+            page + 0x080,
+            page + 0x140,
+            5,
+            0,
+            0
+        ),
+        5
+    );
+    assert_eq!(read_bytes(page, 0x140, 5), b"hello");
+    write_bytes(page, 0x180, proc_path.as_bytes());
+    assert_eq!(
+        dispatch(
+            nr::NEWFSTATAT,
+            (-100i64) as u64,
+            page + 0x180,
+            page + 0x200,
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    vfs::close(fd).unwrap();
+    let _ = vfs::unlink("/caps-file");
+    cleanup();
+}

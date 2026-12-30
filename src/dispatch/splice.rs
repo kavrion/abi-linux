@@ -101,7 +101,7 @@ fn read_offset_pointer(ptr: u64) -> Result<Option<u64>, Errno> {
     if ptr == 0 {
         return Ok(None);
     }
-    if super::user::user_slice_mut(ptr, 8).is_none() {
+    if !super::user::validate_user_write(ptr, 8) {
         return Err(Errno::EFAULT);
     }
     let value = super::user::read_user::<i64>(ptr)?;
@@ -112,11 +112,12 @@ fn read_offset_pointer(ptr: u64) -> Result<Option<u64>, Errno> {
 }
 
 fn write_offset_pointer(ptr: u64, value: u64) -> Result<(), Errno> {
-    let Some(buffer) = super::user::user_slice_mut(ptr, 8) else {
+    let Some(mut buffer) = super::user::user_slice_mut(ptr, 8) else {
         return Err(Errno::EFAULT);
     };
     let value = i64::try_from(value).map_err(|_| Errno::EOVERFLOW)?;
-    buffer.copy_from_slice(&value.to_le_bytes());
+    buffer.as_mut_slice().copy_from_slice(&value.to_le_bytes());
+    buffer.commit().map_err(|_| Errno::EFAULT)?;
     Ok(())
 }
 

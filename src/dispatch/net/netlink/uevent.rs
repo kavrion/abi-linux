@@ -29,17 +29,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::kernel_services::fs::devfs;
-use crate::kernel_services::fs::sysfs::{
-    NetDeviceInfo, Uevent, set_net_devices_hook, set_uevent_hook,
-};
-use crate::kernel_services::net::{
-    DeviceType, LinkFlags, OperState, interface_name, route_snapshot,
-};
+use crate::kernel_services::fs::sysfs::{Uevent, set_net_devices_hook, set_uevent_hook};
+use crate::kernel_services::net::{interface_name, sysfs_net_devices};
 use crate::kernel_services::net_api::netlink::{
     MessageProtocol, MessageSocket as RawNetlinkSocket, set_bind_hook,
 };
 
-use super::route::linux::{device_type_to_wire, link_flags_to_wire};
 use super::{KOBJECT_UEVENT_KERNEL_GROUP, broadcast_uevent};
 
 /// Next `SEQNUM` handed to a uevent message.
@@ -318,63 +313,6 @@ fn on_sysfs_uevent(event: &Uevent<'_>) {
     if broadcast_uevent(&message) > 0 {
         crate::kernel_services::process::wake_net_waiters();
     }
-}
-
-/// Format a MAC address as lowercase colon-separated octets.
-fn format_address(address: crate::kernel_services::net_api::MacAddr) -> String {
-    let octets = address.octets();
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
-    )
-}
-
-/// Sysfs `operstate` attribute text for a neutral link operational state.
-fn operstate_name(state: OperState) -> &'static str {
-    match state {
-        OperState::NotPresent => "notpresent",
-        OperState::Down => "down",
-        OperState::LowerLayerDown => "lowerlayerdown",
-        OperState::Testing => "testing",
-        OperState::Dormant => "dormant",
-        OperState::Up => "up",
-        OperState::Unknown => "unknown",
-    }
-}
-
-/// Sysfs `type` attribute (ARPHRD number) for a neutral device type.
-fn device_type_number(device_type: DeviceType) -> u32 {
-    u32::from(device_type_to_wire(device_type))
-}
-
-/// Live network-interface inventory served to `/sys/class/net/<iface>`.
-///
-/// Reads the route protocol snapshot provider, so the sysfs attributes agree
-/// with `ip link` and udev's `net_id` builtin without duplicating stack state
-/// in `kernel-fs`.
-fn sysfs_net_devices() -> Vec<NetDeviceInfo> {
-    let snapshot = route_snapshot();
-    snapshot
-        .links
-        .into_iter()
-        .map(|link| {
-            let address = format_address(link.address);
-            let arp_type = device_type_number(link.link_type);
-            let mut info = NetDeviceInfo::new(&link.name, link.ifindex, arp_type, address.as_str());
-            info.iflink = link.ifindex;
-            info.addr_len = 6;
-            info.flags = link_flags_to_wire(link.flags);
-            info.mtu = link.mtu;
-            info.operstate = String::from(operstate_name(link.operstate));
-            info.carrier = u8::from(
-                link.flags.contains(LinkFlags::RUNNING) || link.operstate == OperState::Up,
-            );
-            if link.link_type != DeviceType::Loopback {
-                info.speed = Some(10_000);
-            }
-            info
-        })
-        .collect()
 }
 
 /// Bind observer: replay the device inventory when a socket joins the kernel

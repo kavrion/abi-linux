@@ -68,6 +68,7 @@ use abi_linux::Errno;
 use abi_linux::ErrnoExt;
 use abi_linux::caps::{CAP_NET_ADMIN, CAP_NET_RAW, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use abi_linux::structs::{Timespec, Timeval, Ucred};
+use kavrion_abi::types::PeerCredentials;
 use kernel_core::mem::Frame;
 use kernel_core::{KernelError, KernelResult};
 
@@ -89,11 +90,12 @@ use self::sockopt_uapi::{
     SO_DOMAIN, SO_ERROR, SO_PEERCRED, SO_PEERGROUPS, SO_PROTOCOL, SO_TYPE, SOCKOPT_INT_LEN,
     SOCKOPT_TIMEVAL_LEN, SOL_SOCKET,
 };
-use super::user::{read_user, user_slice, user_slice_mut, write_user};
+use super::user::{read_user, user_slice, user_slice_mut, validate_user_write, write_user};
 
 mod cmsg;
 mod netlink;
 pub(crate) mod netlink_uapi;
+pub(crate) mod ping_group_range;
 mod sockopt_uapi;
 mod unix_addr;
 
@@ -101,6 +103,11 @@ mod unix_addr;
 pub(crate) fn install_hooks() {
     netlink_uapi::install();
     crate::kernel_services::process::set_pending_address_writer(pending_address_writer);
+}
+
+/// Install the Linux ping socket permission policy hook.
+pub(crate) fn install_ping_policy_hook() {
+    ping_group_range::install_hooks();
 }
 
 /// `AF_INET`.
@@ -224,7 +231,7 @@ fn parse_sockaddr(ptr: u64, len: u64) -> Result<(Ipv4Addr, u16), Errno> {
         return Err(Errno::EFAULT);
     }
     let bytes = user_slice(ptr, SOCKADDR_IN_LEN).ok_or(Errno::EFAULT)?;
-    decode_sockaddr(bytes)
+    decode_sockaddr(bytes.as_slice())
 }
 
 /// Decoded socket address of either supported family.
@@ -252,6 +259,7 @@ fn sockaddr_family(ptr: u64, len: u64) -> Result<u16, Errno> {
         });
     }
     let bytes = user_slice(ptr, 2).ok_or(Errno::EFAULT)?;
+    let bytes = bytes.as_slice();
     Ok(u16::from_ne_bytes([bytes[0], bytes[1]]))
 }
 
@@ -273,7 +281,7 @@ fn parse_unix_sockaddr(ptr: u64, len: u64) -> Result<UnixAddr, Errno> {
         return Err(Errno::EINVAL);
     }
     let bytes = user_slice(ptr, len).ok_or(Errno::EFAULT)?;
-    unix_addr::decode_addr(bytes)
+    unix_addr::decode_addr(bytes.as_slice())
 }
 
 /// Decode a `sockaddr_nl` from user memory.
@@ -289,7 +297,7 @@ fn parse_sockaddr_nl(ptr: u64, len: u64) -> Result<(u32, u32), Errno> {
         return Err(Errno::EFAULT);
     }
     let bytes = user_slice(ptr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
-    netlink_uapi::decode_sockaddr_nl(bytes)
+    netlink_uapi::decode_sockaddr_nl(bytes.as_slice())
 }
 
 /// Decode an `AF_INET`, `AF_UNIX` or `AF_NETLINK` address.
@@ -325,7 +333,7 @@ fn prepare_unix_sockaddr_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> R
         return Err(Errno::EINVAL);
     }
     let capacity = (capacity as usize).min(unix_addr::SOCKADDR_UN_LEN);
-    if user_slice_mut(addr, capacity).is_none() {
+    if !validate_user_write(addr, capacity) {
         return Err(Errno::EFAULT);
     }
     Ok(())
@@ -343,8 +351,9 @@ fn store_unix_sockaddr(addr: u64, addrlen_ptr: u64, name: Option<&UnixAddr>) -> 
     if written == 0 {
         return Err(Errno::EINVAL);
     }
-    let buffer = user_slice_mut(addr, written).ok_or(Errno::EFAULT)?;
-    buffer.copy_from_slice(&bytes[..written]);
+    let mut buffer = user_slice_mut(addr, written).ok_or(Errno::EFAULT)?;
+    buffer.as_mut_slice().copy_from_slice(&bytes[..written]);
+    buffer.commit().map_err(Errno::from)?;
     if write_user(addrlen_ptr, written as u32) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -370,19 +379,20 @@ fn prepare_sockaddr_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> Result
     if u64::from(capacity) < SOCKADDR_IN_SIZE {
         return Err(Errno::EINVAL);
     }
-    if user_slice_mut(addr, SOCKADDR_IN_LEN).is_none() {
+    if !validate_user_write(addr, SOCKADDR_IN_LEN) {
         return Err(Errno::EFAULT);
     }
     Ok(())
 }
 
 fn write_root_bytes(root: Frame, ptr: u64, bytes: &[u8]) -> KernelResult<()> {
-    let Some(buffer) = crate::kernel_services::user_mem::user_slice_mut_for(root, ptr, bytes.len())
+    let Some(mut buffer) =
+        crate::kernel_services::user_mem::user_slice_mut_for(root, ptr, bytes.len())
     else {
         return Err(KernelError::Fault);
     };
-    buffer.copy_from_slice(bytes);
-    Ok(())
+    buffer.as_mut_slice().copy_from_slice(bytes);
+    buffer.commit()
 }
 
 fn write_root_u32(root: Frame, ptr: u64, value: u32) -> KernelResult<()> {
@@ -406,12 +416,12 @@ fn pending_address_writer(
         PendingPeerAddress::Unix(name) => {
             let capacity = {
                 let Some(bytes) =
-                    crate::kernel_services::user_mem::user_slice_mut_for(root, addrlen_ptr, 4)
+                    crate::kernel_services::user_mem::user_slice_for(root, addrlen_ptr, 4)
                 else {
                     return Err(KernelError::Fault);
                 };
                 let mut raw = [0u8; 4];
-                raw.copy_from_slice(bytes);
+                raw.copy_from_slice(bytes.as_slice());
                 u32::from_ne_bytes(raw) as usize
             };
             if capacity < 2 {
@@ -440,8 +450,9 @@ fn store_sockaddr(addr: u64, addrlen_ptr: u64, ip: Ipv4Addr, port: u16) -> Resul
         return Ok(());
     }
     let bytes = encode_sockaddr(ip, port);
-    let buffer = user_slice_mut(addr, SOCKADDR_IN_LEN).ok_or(Errno::EFAULT)?;
-    buffer.copy_from_slice(&bytes);
+    let mut buffer = user_slice_mut(addr, SOCKADDR_IN_LEN).ok_or(Errno::EFAULT)?;
+    buffer.as_mut_slice().copy_from_slice(&bytes);
+    buffer.commit().map_err(Errno::from)?;
     if write_user(addrlen_ptr, SOCKADDR_IN_SIZE as u32) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -468,7 +479,7 @@ fn prepare_sockaddr_nl_out(addr: u64, addrlen_ptr: u64, allow_null: bool) -> Res
     if u64::from(capacity) < SOCKADDR_NL_SIZE {
         return Err(Errno::EINVAL);
     }
-    if user_slice_mut(addr, SOCKADDR_NL_LEN).is_none() {
+    if !validate_user_write(addr, SOCKADDR_NL_LEN) {
         return Err(Errno::EFAULT);
     }
     Ok(())
@@ -480,8 +491,9 @@ fn store_sockaddr_nl(addr: u64, addrlen_ptr: u64, pid: u32, groups: u32) -> Resu
         return Ok(());
     }
     let bytes = netlink_uapi::encode_sockaddr_nl(pid, groups);
-    let buffer = user_slice_mut(addr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
-    buffer.copy_from_slice(&bytes);
+    let mut buffer = user_slice_mut(addr, SOCKADDR_NL_LEN).ok_or(Errno::EFAULT)?;
+    buffer.as_mut_slice().copy_from_slice(&bytes);
+    buffer.commit().map_err(Errno::from)?;
     if write_user(addrlen_ptr, SOCKADDR_NL_SIZE as u32) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -532,17 +544,14 @@ fn read_msghdr(msg: u64) -> Result<MsgHdrFields, Errno> {
     })
 }
 
-/// Sender `struct ucred` used for netlink `SCM_CREDENTIALS` and permissions.
+/// Sender credentials used for netlink `SCM_CREDENTIALS` and permissions.
 ///
 /// Linux reports the thread-group id and real UID/GID. Before the process
 /// table exists (host unit tests and very early boot) the same root fallback
-/// used by `getuid`/`getgid` keeps the ABI observable.
-fn current_netlink_credentials() -> Ucred {
-    Ucred {
-        pid: crate::kernel_services::process::current_tgid() as i32,
-        uid: crate::kernel_services::process::current_uid().unwrap_or(0),
-        gid: crate::kernel_services::process::current_gid().unwrap_or(0),
-    }
+/// used by `getuid`/`getgid` keeps the ABI observable. The service returns the
+/// neutral model; wire encoding is performed only at the `ucred` boundary.
+fn current_netlink_credentials() -> PeerCredentials {
+    crate::kernel_services::net::current_ucred()
 }
 
 /// Whether the caller may target a non-kernel netlink destination.
@@ -576,7 +585,10 @@ fn socket_raw_allowed() -> bool {
 
 /// Validate an explicit `SCM_CREDENTIALS` payload against the sender.
 #[cfg_attr(not(test), allow(dead_code))]
-fn validate_supplied_credentials(supplied: Ucred, sender: Ucred) -> Result<(), Errno> {
+fn validate_supplied_credentials(
+    supplied: PeerCredentials,
+    sender: PeerCredentials,
+) -> Result<(), Errno> {
     let Ok(creds) = crate::kernel_services::process::current_credentials() else {
         return Ok(());
     };
@@ -610,6 +622,7 @@ fn validate_attach_filter(optval: u64, optlen: u64) -> Result<(), Errno> {
         return Err(Errno::EFAULT);
     }
     let bytes = user_slice(optval, SOCK_FPROG_LEN).ok_or(Errno::EFAULT)?;
+    let bytes = bytes.as_slice();
     let len = usize::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
     if len > BPF_MAX_INSNS {
         return Err(Errno::EINVAL);
@@ -688,7 +701,7 @@ fn validate_recv_control(ptr: u64, len: u64) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
-    if ptr == 0 || user_slice_mut(ptr, len).is_none() {
+    if ptr == 0 || !validate_user_write(ptr, len) {
         return Err(Errno::EFAULT);
     }
     Ok(())
@@ -708,7 +721,7 @@ fn parse_user_send_control(ptr: u64, len: u64) -> Result<cmsg::SendControl, Errn
         return Err(Errno::EFAULT);
     }
     let control = user_slice(ptr, len).ok_or(Errno::EFAULT)?;
-    cmsg::parse_send_control_full(control).map_err(Errno::from)
+    cmsg::parse_send_control_full(control.as_slice()).map_err(Errno::from)
 }
 
 /// Validate the send iovec array and gather up to `limit` payload bytes.
@@ -750,7 +763,7 @@ fn collect_send_prefix(
             continue;
         }
         let bytes = user_slice(base, take).ok_or(Errno::EFAULT)?;
-        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(bytes.as_slice());
         remaining -= take;
     }
     Ok(payload)
@@ -788,7 +801,7 @@ fn collect_send_payload_limited(
             continue;
         }
         let bytes = user_slice(base, len).ok_or(Errno::EFAULT)?;
-        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(bytes.as_slice());
     }
     Ok(payload)
 }
@@ -1057,14 +1070,15 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
     let Ok(len) = usize::try_from(len) else {
         return Errno::EINVAL.as_i64();
     };
-    let data: &[u8] = if len == 0 {
-        &[]
+    let data = if len == 0 {
+        None
     } else {
         match user_slice(buf, len) {
-            Some(data) => data,
+            Some(data) => Some(data),
             None => return Errno::EFAULT.as_i64(),
         }
     };
+    let data: &[u8] = data.as_deref().unwrap_or(&[]);
     match &*socket {
         NetSocket::Udp(socket) => {
             let result = if addr == 0 {
@@ -1164,6 +1178,15 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, add
     }
 }
 
+fn commit_recv_buffer(
+    buffer: Option<crate::kernel_services::user_mem::UserWrite>,
+) -> Result<(), Errno> {
+    match buffer {
+        Some(buffer) => buffer.commit().map_err(Errno::from),
+        None => Ok(()),
+    }
+}
+
 /// `recvfrom(fd, buf, len, flags, sockaddr, addrlen_ptr)` blocking read.
 ///
 /// The buffer is validated before sleeping. `MSG_NOSIGNAL` is ignored and
@@ -1218,13 +1241,18 @@ pub(super) fn sys_recvfrom(
     let Ok(len) = usize::try_from(len) else {
         return Errno::EINVAL.as_i64();
     };
-    let buffer: &mut [u8] = if len == 0 {
-        &mut []
+    let mut buffer = if len == 0 {
+        None
     } else {
         match user_slice_mut(buf, len) {
-            Some(buffer) => buffer,
+            Some(buffer) => Some(buffer),
             None => return Errno::EFAULT.as_i64(),
         }
+    };
+    let mut empty: [u8; 0] = [];
+    let buffer_slice: &mut [u8] = match buffer.as_mut() {
+        Some(buffer) => buffer.as_mut_slice(),
+        None => &mut empty,
     };
     if let NetSocket::Unix(unix) = &*socket {
         let nonblocking = nonblock || unix.nonblock();
@@ -1232,8 +1260,11 @@ pub(super) fn sys_recvfrom(
             return errno.as_i64();
         }
         if peek {
-            return match unix.peek(buffer) {
+            return match unix.peek(buffer_slice) {
                 Ok(Some(read)) => {
+                    if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                        return errno.as_i64();
+                    }
                     if let Err(errno) = store_unix_sockaddr(addr, addrlen_ptr, None) {
                         return errno.as_i64();
                     }
@@ -1247,8 +1278,11 @@ pub(super) fn sys_recvfrom(
                 Err(error) => error.as_errno().as_i64(),
             };
         }
-        return match unix.recv_from(buffer) {
+        return match unix.recv_from(buffer_slice) {
             Ok(Some((source, read))) => {
+                if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                    return errno.as_i64();
+                }
                 if let Err(errno) = store_unix_sockaddr(addr, addrlen_ptr, source.as_ref()) {
                     return errno.as_i64();
                 }
@@ -1282,12 +1316,15 @@ pub(super) fn sys_recvfrom(
             return errno.as_i64();
         }
         let received = if peek {
-            netlink.peek_message(buffer)
+            netlink.peek_message(buffer_slice)
         } else {
-            netlink.recv_message(buffer)
+            netlink.recv_message(buffer_slice)
         };
         return match received {
             Ok(received) => {
+                if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                    return errno.as_i64();
+                }
                 if let Err(errno) = store_sockaddr_nl(
                     addr,
                     addrlen_ptr,
@@ -1318,26 +1355,36 @@ pub(super) fn sys_recvfrom(
         // are ignored, as Linux does for recvfrom on a connected stream.
         // MSG_PEEK reads headers without consuming (wget probes headers).
         let result = match (peek, nonblock) {
-            (true, true) => tcp.peek_nonblock(buffer),
-            (true, false) => tcp.peek(buffer),
-            (false, true) => tcp.read_nonblock(buffer),
-            (false, false) => socket.read(buffer),
+            (true, true) => tcp.peek_nonblock(buffer_slice),
+            (true, false) => tcp.peek(buffer_slice),
+            (false, true) => tcp.read_nonblock(buffer_slice),
+            (false, false) => socket.read(buffer_slice),
         };
         return match result {
-            Ok(read) => match i64::try_from(read) {
-                Ok(read) => read,
-                Err(_) => Errno::EOVERFLOW.as_i64(),
-            },
+            Ok(read) => {
+                if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                    return errno.as_i64();
+                }
+                match i64::try_from(read) {
+                    Ok(read) => read,
+                    Err(_) => Errno::EOVERFLOW.as_i64(),
+                }
+            }
             Err(KernelError::WouldBlock) if nonblock || socket.nonblock() => Errno::EAGAIN.as_i64(),
             Err(KernelError::WouldBlock) if peek => {
                 // Blocking peek with an empty queue: drain once and retry
                 // without consuming bytes; wget/curl already waited readable.
                 crate::kernel_services::net::poll();
-                match tcp.peek(buffer) {
-                    Ok(read) => match i64::try_from(read) {
-                        Ok(read) => read,
-                        Err(_) => Errno::EOVERFLOW.as_i64(),
-                    },
+                match tcp.peek(buffer_slice) {
+                    Ok(read) => {
+                        if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                            return errno.as_i64();
+                        }
+                        match i64::try_from(read) {
+                            Ok(read) => read,
+                            Err(_) => Errno::EOVERFLOW.as_i64(),
+                        }
+                    }
                     Err(KernelError::WouldBlock) => Errno::EAGAIN.as_i64(),
                     Err(error) => error.as_errno().as_i64(),
                 }
@@ -1360,12 +1407,15 @@ pub(super) fn sys_recvfrom(
         return errno.as_i64();
     }
     let received = if nonblock {
-        socket.recv_from_nonblock(buffer)
+        socket.recv_from_nonblock(buffer_slice)
     } else {
-        socket.recv_from(buffer)
+        socket.recv_from(buffer_slice)
     };
     match received {
         Ok(Some((src, src_port, read))) => {
+            if let Err(errno) = commit_recv_buffer(buffer.take()) {
+                return errno.as_i64();
+            }
             if let Err(errno) = store_sockaddr(addr, addrlen_ptr, src, src_port) {
                 return errno.as_i64();
             }
@@ -1533,6 +1583,7 @@ pub(super) fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
             Some(bytes) => bytes,
             None => return Errno::EFAULT.as_i64(),
         };
+        let bytes = bytes.as_slice();
         let mut len = bytes.len();
         while len > 0 && bytes[len - 1] == 0 {
             len -= 1;
@@ -1682,13 +1733,17 @@ fn get_peer_groups(socket: &NetSocket, optval: u64, optlen: u64) -> i64 {
         if optval == 0 {
             return Errno::EFAULT.as_i64();
         }
-        let Some(destination) = user_slice_mut(optval, required as usize) else {
+        let Some(mut destination) = user_slice_mut(optval, required as usize) else {
             return Errno::EFAULT.as_i64();
         };
+        let target = destination.as_mut_slice();
         for (index, gid) in groups.iter().enumerate() {
             let offset = index * core::mem::size_of::<u32>();
-            destination[offset..offset + core::mem::size_of::<u32>()]
+            target[offset..offset + core::mem::size_of::<u32>()]
                 .copy_from_slice(&gid.to_ne_bytes());
+        }
+        if let Err(error) = destination.commit() {
+            return Errno::from(error).as_i64();
         }
     }
     if write_user(optlen, required) != 0 {
@@ -1769,7 +1824,7 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         SocketOptionValue::Flag(_) | SocketOptionValue::Integer(_) => SOCKOPT_INT_LEN,
         SocketOptionValue::Timestamping { .. } => sockopt_uapi::SOCKOPT_TIMESTAMPING_LEN,
         SocketOptionValue::Timeout(_) => SOCKOPT_TIMEVAL_LEN,
-        SocketOptionValue::PeerCredentials(_) => core::mem::size_of::<Ucred>() as u32,
+        SocketOptionValue::PeerCredentials(_) => Ucred::WIRE_LEN as u32,
         SocketOptionValue::Device(device) => (device.len() as u32) + 1,
     };
     let capacity: u32 = match read_user(optlen) {
@@ -1788,14 +1843,18 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         SocketOptionValue::Timeout(timeout) => {
             write_user(optval, sockopt_uapi::timeout_to_timeval(timeout))
         }
-        SocketOptionValue::PeerCredentials(creds) => write_user(optval, creds),
+        SocketOptionValue::PeerCredentials(creds) => write_ucred_user(optval, Ucred::from(creds)),
         SocketOptionValue::Device(device) => {
             let len = device.len();
-            let Some(destination) = user_slice_mut(optval, len + 1) else {
+            let Some(mut destination) = user_slice_mut(optval, len + 1) else {
                 return Errno::EFAULT.as_i64();
             };
-            destination[..len].copy_from_slice(device.as_bytes());
-            destination[len] = 0;
+            let target = destination.as_mut_slice();
+            target[..len].copy_from_slice(device.as_bytes());
+            target[len] = 0;
+            if let Err(error) = destination.commit() {
+                return Errno::from(error).as_i64();
+            }
             0
         }
     };
@@ -1806,6 +1865,20 @@ pub(super) fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, opt
         return Errno::EFAULT.as_i64();
     }
     0
+}
+
+/// Write the little-endian Linux `struct ucred` wire bytes to user memory.
+fn write_ucred_user(optval: u64, creds: Ucred) -> i64 {
+    let Some(mut destination) = user_slice_mut(optval, Ucred::WIRE_LEN) else {
+        return Errno::EFAULT.as_i64();
+    };
+    destination
+        .as_mut_slice()
+        .copy_from_slice(&creds.to_le_bytes());
+    match destination.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
 }
 
 /// `shutdown(fd, how)`: TCP and UNIX streams close a direction; UDP and
@@ -2365,8 +2438,11 @@ fn scatter_iovecs(iov_ptr: u64, count: usize, data: &[u8]) -> Result<usize, Errn
         if chunk == 0 {
             continue;
         }
-        let destination = user_slice_mut(base, chunk).ok_or(Errno::EFAULT)?;
-        destination.copy_from_slice(&data[copied..copied + chunk]);
+        let mut destination = user_slice_mut(base, chunk).ok_or(Errno::EFAULT)?;
+        destination
+            .as_mut_slice()
+            .copy_from_slice(&data[copied..copied + chunk]);
+        destination.commit().map_err(Errno::from)?;
         copied += chunk;
     }
     Ok(copied)
@@ -2391,8 +2467,11 @@ fn store_recvmsg_unix_name(
     let (bytes, actual) = unix_addr::encode_addr(source);
     let capacity = name_len as usize;
     let written = actual.min(capacity).min(unix_addr::SOCKADDR_UN_LEN);
-    let destination = user_slice_mut(name_ptr, written).ok_or(Errno::EFAULT)?;
-    destination.copy_from_slice(&bytes[..written]);
+    let mut destination = user_slice_mut(name_ptr, written).ok_or(Errno::EFAULT)?;
+    destination
+        .as_mut_slice()
+        .copy_from_slice(&bytes[..written]);
+    destination.commit().map_err(Errno::from)?;
     if write_user(msg + MSGHDR_NAMELEN, written as u32) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -2417,8 +2496,9 @@ fn store_recvmsg_inet_name(
         return Ok(());
     }
     let bytes = encode_sockaddr(ip, port);
-    let destination = user_slice_mut(name_ptr, SOCKADDR_IN_LEN).ok_or(Errno::EFAULT)?;
-    destination.copy_from_slice(&bytes);
+    let mut destination = user_slice_mut(name_ptr, SOCKADDR_IN_LEN).ok_or(Errno::EFAULT)?;
+    destination.as_mut_slice().copy_from_slice(&bytes);
+    destination.commit().map_err(Errno::from)?;
     if write_user(msg + MSGHDR_NAMELEN, SOCKADDR_IN_SIZE as u32) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -2430,7 +2510,7 @@ struct RecvmsgControl<'a> {
     msg: u64,
     control_ptr: u64,
     control_len: u64,
-    creds: Option<Ucred>,
+    creds: Option<PeerCredentials>,
     timestamp_state: TimestampState,
     rights: &'a [crate::kernel_services::net_api::unix::UnixRights],
     cloexec: bool,
@@ -2457,51 +2537,61 @@ fn write_recvmsg_control(control_msg: RecvmsgControl<'_>) -> Result<(), Errno> {
         base_flags,
         pktinfo_group,
     } = control_msg;
-    let mut empty_control: [u8; 0] = [];
-    let control: &mut [u8] = if control_ptr != 0 && control_len >= cmsg::CMSG_HDR_LEN as u64 {
+    let mut buffer = if control_ptr != 0 && control_len >= cmsg::CMSG_HDR_LEN as u64 {
         let len = usize::try_from(control_len).map_err(|_| Errno::EINVAL)?;
-        user_slice_mut(control_ptr, len).ok_or(Errno::EFAULT)?
+        Some(user_slice_mut(control_ptr, len).ok_or(Errno::EFAULT)?)
     } else {
-        &mut empty_control
+        None
     };
-    let mut writer = cmsg::ControlWriter::new(control);
-    if let Some(creds) = creds {
-        writer.put_credentials(creds);
-    }
-    let need_flags =
-        sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE | sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE;
-    if timestamp_state.enabled
-        || timestamp_state.timestamping_flags.bits() & need_flags == need_flags
-    {
-        append_timestamp_cmsgs(&mut writer, timestamp_state, receive_timestamp_now());
-    }
-    if let Some(group) = pktinfo_group {
-        writer.put(
-            cmsg::SOL_NETLINK,
-            cmsg::NETLINK_PKTINFO,
-            &group.to_ne_bytes(),
-        );
-    }
-    if !rights.is_empty() {
-        let remaining = writer.remaining();
-        let max_fds = if remaining > cmsg::CMSG_HDR_LEN {
-            (remaining - cmsg::CMSG_HDR_LEN) / core::mem::size_of::<i32>()
-        } else {
-            0
+    let (written, truncated) = {
+        let mut empty_control: [u8; 0] = [];
+        let control: &mut [u8] = match buffer.as_mut() {
+            Some(buffer) => buffer.as_mut_slice(),
+            None => &mut empty_control,
         };
-        let (installed, truncated) = deliver_rights(slot(), rights, max_fds, cloexec);
-        if !installed.is_empty() {
-            writer.put_rights(&installed);
+        let mut writer = cmsg::ControlWriter::new(control);
+        if let Some(creds) = creds {
+            writer.put_credentials(Ucred::from(creds));
         }
-        if truncated {
-            writer.mark_truncated();
+        let need_flags =
+            sockopt_uapi::SOF_TIMESTAMPING_RX_SOFTWARE | sockopt_uapi::SOF_TIMESTAMPING_SOFTWARE;
+        if timestamp_state.enabled
+            || timestamp_state.timestamping_flags.bits() & need_flags == need_flags
+        {
+            append_timestamp_cmsgs(&mut writer, timestamp_state, receive_timestamp_now());
         }
+        if let Some(group) = pktinfo_group {
+            writer.put(
+                cmsg::SOL_NETLINK,
+                cmsg::NETLINK_PKTINFO,
+                &group.to_ne_bytes(),
+            );
+        }
+        if !rights.is_empty() {
+            let remaining = writer.remaining();
+            let max_fds = if remaining > cmsg::CMSG_HDR_LEN {
+                (remaining - cmsg::CMSG_HDR_LEN) / core::mem::size_of::<i32>()
+            } else {
+                0
+            };
+            let (installed, truncated) = deliver_rights(slot(), rights, max_fds, cloexec);
+            if !installed.is_empty() {
+                writer.put_rights(&installed);
+            }
+            if truncated {
+                writer.mark_truncated();
+            }
+        }
+        (writer.written(), writer.truncated())
+    };
+    if let Some(buffer) = buffer {
+        buffer.commit().map_err(Errno::from)?;
     }
     let mut flags = base_flags;
-    if writer.truncated() {
+    if truncated {
         flags |= MSG_CTRUNC;
     }
-    if write_user(msg + MSGHDR_CONTROLLEN, writer.written() as u64) != 0 {
+    if write_user(msg + MSGHDR_CONTROLLEN, written as u64) != 0 {
         return Err(Errno::EFAULT);
     }
     if write_user(msg + MSGHDR_FLAGS, flags) != 0 {
@@ -2574,7 +2664,7 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
         NetSocket::Netlink(netlink) => {
             if name_ptr != 0
                 && name_len >= SOCKADDR_NL_SIZE as u32
-                && user_slice_mut(name_ptr, SOCKADDR_NL_LEN).is_none()
+                && !validate_user_write(name_ptr, SOCKADDR_NL_LEN)
             {
                 return Errno::EFAULT.as_i64();
             }
@@ -2602,10 +2692,13 @@ pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
                         received.source_pid,
                         received.source_groups,
                     );
-                    let Some(destination) = user_slice_mut(name_ptr, SOCKADDR_NL_LEN) else {
+                    let Some(mut destination) = user_slice_mut(name_ptr, SOCKADDR_NL_LEN) else {
                         return Errno::EFAULT.as_i64();
                     };
-                    destination.copy_from_slice(&bytes);
+                    destination.as_mut_slice().copy_from_slice(&bytes);
+                    if let Err(error) = destination.commit() {
+                        return Errno::from(error).as_i64();
+                    }
                     if write_user(msg + MSGHDR_NAMELEN, SOCKADDR_NL_SIZE as u32) != 0 {
                         return Errno::EFAULT.as_i64();
                     }
@@ -2914,7 +3007,7 @@ pub(super) fn sys_socketpair(domain: u64, kind: u64, protocol: u64, sv: u64) -> 
     if sv == 0 {
         return Errno::EFAULT.as_i64();
     }
-    if user_slice_mut(sv, 8).is_none() {
+    if !validate_user_write(sv, 8) {
         return Errno::EFAULT.as_i64();
     }
     let (first, second) = crate::kernel_services::net::UnixSocket::pair(kind);
@@ -2939,13 +3032,19 @@ pub(super) fn sys_socketpair(domain: u64, kind: u64, protocol: u64, sv: u64) -> 
             return error.as_errno().as_i64();
         }
     };
-    let Some(slots) = user_slice_mut(sv, 8) else {
+    let Some(mut slots) = user_slice_mut(sv, 8) else {
         let _ = crate::kernel_services::fd::fd_close(slot(), first_fd);
         let _ = crate::kernel_services::fd::fd_close(slot(), second_fd);
         return Errno::EFAULT.as_i64();
     };
-    slots[0..4].copy_from_slice(&(first_fd as i32).to_ne_bytes());
-    slots[4..8].copy_from_slice(&(second_fd as i32).to_ne_bytes());
+    let target = slots.as_mut_slice();
+    target[0..4].copy_from_slice(&(first_fd as i32).to_ne_bytes());
+    target[4..8].copy_from_slice(&(second_fd as i32).to_ne_bytes());
+    if let Err(error) = slots.commit() {
+        let _ = crate::kernel_services::fd::fd_close(slot(), first_fd);
+        let _ = crate::kernel_services::fd::fd_close(slot(), second_fd);
+        return Errno::from(error).as_i64();
+    }
     0
 }
 

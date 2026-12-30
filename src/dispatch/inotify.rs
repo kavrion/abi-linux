@@ -263,12 +263,25 @@ pub(super) fn sys_inotify_add_watch(fd: u64, ptr: u64, mask: u64) -> i64 {
         Err(errno) => return errno.as_i64(),
     };
     let neutral_mask = linux_to_notify_mask(mask);
-    match crate::kernel_services::fd::fd_inotify_add_watch(
-        inotify_slot(),
-        fd,
-        &absolute,
-        neutral_mask,
+    let slot = inotify_slot();
+    let root = crate::kernel_services::process::current_fs_root();
+    let logical = crate::kernel_services::vfs::root_relative_global(root.as_str(), &absolute)
+        .unwrap_or_else(|_| absolute.clone());
+    if let Some(target_fd) = crate::kernel_services::fd::parse_proc_fd_path(
+        &logical,
+        crate::kernel_services::process::current_pid(),
     ) {
+        return match crate::kernel_services::fd::fd_inotify_add_watch_fd(
+            slot,
+            fd,
+            target_fd,
+            neutral_mask,
+        ) {
+            Ok(wd) => i64::from(wd),
+            Err(error) => error.as_errno().as_i64(),
+        };
+    }
+    match crate::kernel_services::fd::fd_inotify_add_watch(slot, fd, &absolute, neutral_mask) {
         Ok(wd) => i64::from(wd),
         Err(error) => error.as_errno().as_i64(),
     }

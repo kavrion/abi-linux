@@ -11,7 +11,9 @@ use abi_linux::ErrnoExt;
 use abi_linux::types::Mode;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
+use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
@@ -21,13 +23,43 @@ use crate::kernel_services::fs::mount::{MountFlags, MountPropagation};
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
 use crate::kernel_services::fs::vfs::FileSystem;
 use crate::kernel_services::fs::vfs::{S_IFBLK, S_IFCHR, S_IFMT, S_IFSOCK, Vfs};
-use crate::kernel_services::fs::{Cgroup2Fs, DevPtsFs, ProcFs, SysFs};
+use crate::kernel_services::fs::{
+    Cgroup2Fs, CpioEntrySpec, CpioFs, DevFs, DevPtsFs, OverlayFs, ProcFs, SysFs, Tmpfs,
+    TmpfsMountOptions,
+};
 use crate::kernel_services::vfs::{self, MountRequest, UmountRequest, permissions};
 
 use super::super::user::user_cstr;
 use super::path::{resolve_user_path, resolve_user_path_nofollow};
 
 const MAX_MOUNT_DATA: usize = 4096;
+
+/// Resolve a mount source/target path, expanding `/proc/self/fd/N` magic
+/// links to the descriptor's recorded pathname (Linux bind-mounts over a
+/// pinned file descriptor this way, for example systemd's machine-id setup).
+fn resolve_mount_path(path: &str) -> Result<String, Errno> {
+    let resolved = resolve_user_path(path)?;
+    let root = crate::kernel_services::process::current_fs_root();
+    let logical = crate::kernel_services::vfs::root_relative_global(root.as_str(), &resolved)
+        .unwrap_or_else(|_| resolved.clone());
+    if let Some(target_fd) = crate::kernel_services::fd::parse_proc_fd_path(
+        &logical,
+        crate::kernel_services::process::current_pid(),
+    ) {
+        let slot = crate::kernel_services::process::current_resource_slot()
+            .or_else(crate::kernel_services::process::current_index)
+            .unwrap_or(0);
+        if !crate::kernel_services::fd::fd_is_open(slot, target_fd) {
+            return Err(Errno::EBADF);
+        }
+        return match crate::kernel_services::fd::fd_recorded_path(slot, target_fd) {
+            Ok(Some(recorded)) => Ok(recorded),
+            Ok(None) => Err(Errno::ENOENT),
+            Err(error) => Err(error.as_errno()),
+        };
+    }
+    Ok(resolved)
+}
 
 /// Linux `mount(2)` read-only flag.
 pub(crate) const MS_RDONLY: u32 = 0x0000_0001;
@@ -261,12 +293,12 @@ pub(crate) fn sys_mount(
     };
     // Target and bind/move sources are paths in the caller's logical root
     // (chroot + cwd). Keep filesystem label / device sources untouched.
-    let target = match resolve_user_path(&target) {
+    let target = match resolve_mount_path(&target) {
         Ok(target) => target,
         Err(errno) => return errno.as_i64(),
     };
     let source = if flags & (MS_BIND | MS_MOVE) != 0 && !source.is_empty() {
-        match resolve_user_path(&source) {
+        match resolve_mount_path(&source) {
             Ok(source) => source,
             Err(errno) => return errno.as_i64(),
         }
@@ -345,10 +377,312 @@ pub(crate) fn sys_umount2(target_ptr: u64, flags: u64) -> i64 {
 /// Visible target of the most recently mounted Linux cgroup v2 hierarchy.
 static CGROUP_MOUNT_TARGET: SpinLock<Option<String>> = SpinLock::new(None);
 
-fn linux_root_layout(vfs: &mut Vfs) -> KernelResult<()> {
-    if vfs.resolve("/bin").is_err() {
-        vfs.mkdir("/bin", Mode::new(0o755))?;
+#[derive(Debug)]
+struct LinuxOverlayOptions {
+    lower: String,
+    upper: String,
+    work: String,
+}
+
+/// Translate Linux tmpfs textual mount data into typed neutral options.
+fn parse_linux_tmpfs_options(data: &str) -> KernelResult<TmpfsMountOptions> {
+    let mut options = TmpfsMountOptions::default();
+    for raw in data.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = token.split_once('=') else {
+            if matches!(token, "mode" | "size" | "uid" | "gid" | "nr_inodes") {
+                return Err(KernelError::InvalidArgument);
+            }
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "mode" => options.mode = Some(parse_octal_mode(value)?),
+            "size" => {
+                if let Some(percent) = value.strip_suffix('%') {
+                    options.size = None;
+                    options.size_percent = Some(parse_percent(percent)?);
+                } else {
+                    options.size_percent = None;
+                    options.size = Some(parse_size(value)?);
+                }
+            }
+            "uid" => options.uid = Some(parse_decimal_u32(value)?),
+            "gid" => options.gid = Some(parse_decimal_u32(value)?),
+            "nr_inodes" => options.nr_inodes = Some(parse_positive_count(value)?),
+            _ => {}
+        }
     }
+    Ok(options)
+}
+
+fn parse_octal_mode(value: &str) -> KernelResult<Mode> {
+    if value.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut mode: u32 = 0;
+    for byte in value.bytes() {
+        if !(b'0'..=b'7').contains(&byte) {
+            return Err(KernelError::InvalidArgument);
+        }
+        mode = mode
+            .checked_mul(8)
+            .and_then(|current| current.checked_add(u32::from(byte - b'0')))
+            .ok_or(KernelError::InvalidArgument)?;
+        if mode > 0o7777 {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    Ok(Mode::new(mode))
+}
+
+fn parse_size(value: &str) -> KernelResult<u64> {
+    if value.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let bytes = value.as_bytes();
+    let (digits, multiplier) = match bytes[bytes.len() - 1] {
+        b'K' | b'k' => (&value[..value.len() - 1], 1024u64),
+        b'M' | b'm' => (&value[..value.len() - 1], 1024u64 * 1024),
+        b'G' | b'g' => (&value[..value.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (value, 1u64),
+    };
+    let amount = parse_decimal_u64(digits)?;
+    amount
+        .checked_mul(multiplier)
+        .ok_or(KernelError::InvalidArgument)
+}
+
+fn parse_decimal_u64(value: &str) -> KernelResult<u64> {
+    if value.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut amount: u64 = 0;
+    for byte in value.bytes() {
+        if !byte.is_ascii_digit() {
+            return Err(KernelError::InvalidArgument);
+        }
+        amount = amount
+            .checked_mul(10)
+            .and_then(|current| current.checked_add(u64::from(byte - b'0')))
+            .ok_or(KernelError::InvalidArgument)?;
+    }
+    Ok(amount)
+}
+
+fn parse_decimal_u32(value: &str) -> KernelResult<u32> {
+    u32::try_from(parse_decimal_u64(value)?).map_err(|_| KernelError::InvalidArgument)
+}
+
+fn parse_percent(value: &str) -> KernelResult<u8> {
+    let amount = parse_decimal_u64(value)?;
+    if !(1..=100).contains(&amount) {
+        return Err(KernelError::InvalidArgument);
+    }
+    u8::try_from(amount).map_err(|_| KernelError::InvalidArgument)
+}
+
+fn parse_positive_count(value: &str) -> KernelResult<u64> {
+    let amount = parse_size(value)?;
+    if amount == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(amount)
+}
+
+fn parse_linux_overlay_options(data: &str) -> KernelResult<LinuxOverlayOptions> {
+    let mut lower = None;
+    let mut upper = None;
+    let mut work = None;
+    for item in data.split(',') {
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value) = item.split_once('=').ok_or(KernelError::InvalidArgument)?;
+        if value.is_empty() {
+            return Err(KernelError::InvalidArgument);
+        }
+        match key {
+            "lowerdir" => {
+                if value.contains(':') {
+                    return Err(KernelError::NotSupported);
+                }
+                lower = Some(String::from(value));
+            }
+            "upperdir" => upper = Some(String::from(value)),
+            "workdir" => work = Some(String::from(value)),
+            _ => return Err(KernelError::NotSupported),
+        }
+    }
+    Ok(LinuxOverlayOptions {
+        lower: lower.ok_or(KernelError::InvalidArgument)?,
+        upper: upper.ok_or(KernelError::InvalidArgument)?,
+        work: work.ok_or(KernelError::InvalidArgument)?,
+    })
+}
+
+fn is_linux_tmpfs_option(key: &str) -> bool {
+    matches!(
+        key,
+        "source"
+            | "size"
+            | "nr_blocks"
+            | "nr_inodes"
+            | "mode"
+            | "uid"
+            | "gid"
+            | "mpol"
+            | "huge"
+            | "inode64"
+            | "inode32"
+            | "noswap"
+            | "ro"
+            | "rw"
+            | "relatime"
+            | "noatime"
+            | "nodiratime"
+            | "strictatime"
+            | "lazytime"
+            | "nosuid"
+            | "suid"
+            | "nodev"
+            | "dev"
+            | "noexec"
+            | "exec"
+            | "nosymfollow"
+            | "sync"
+            | "dirsync"
+            | "mand"
+            | "silent"
+            | "loud"
+            | "quota"
+            | "usrquota"
+            | "grpquota"
+            | "usrquota_works"
+            | "casefold"
+            | "xattr"
+            | "user_xattr"
+    )
+}
+
+fn apply_linux_flag_option(flags: &mut MountFlags, key: &str) {
+    match key {
+        "ro" => *flags |= MountFlags::RDONLY,
+        "rw" => *flags = flags.without(MountFlags::RDONLY),
+        "nosuid" => *flags |= MountFlags::NOSUID,
+        "suid" => *flags = flags.without(MountFlags::NOSUID),
+        "nodev" => *flags |= MountFlags::NODEV,
+        "dev" => *flags = flags.without(MountFlags::NODEV),
+        "noexec" => *flags |= MountFlags::NOEXEC,
+        "exec" => *flags = flags.without(MountFlags::NOEXEC),
+        "noatime" => {
+            *flags = flags
+                .without(MountFlags::RELATIME)
+                .without(MountFlags::NOATIME);
+            *flags |= MountFlags::NOATIME;
+        }
+        "nodiratime" => *flags |= MountFlags::NODIRATIME,
+        "relatime" => {
+            *flags = flags
+                .without(MountFlags::NOATIME)
+                .without(MountFlags::NODIRATIME);
+            *flags |= MountFlags::RELATIME;
+        }
+        "strictatime" => {
+            *flags = flags
+                .without(MountFlags::RELATIME)
+                .without(MountFlags::NOATIME)
+                .without(MountFlags::NODIRATIME);
+        }
+        "sync" => *flags |= MountFlags::SYNCHRONOUS,
+        "mand" => *flags |= MountFlags::MANDLOCK,
+        _ => {}
+    }
+}
+
+fn linux_tmpfs_option(
+    option: FsContextOption<'_>,
+    options: &mut TmpfsMountOptions,
+    flags: &mut MountFlags,
+) -> KernelResult<()> {
+    match option {
+        FsContextOption::Flag(key) => {
+            if key.is_empty() || !is_linux_tmpfs_option(key) {
+                return Err(KernelError::InvalidArgument);
+            }
+            apply_linux_flag_option(flags, key);
+            Ok(())
+        }
+        FsContextOption::String(key, value) => {
+            if key.is_empty() || !is_linux_tmpfs_option(key) {
+                return Err(KernelError::InvalidArgument);
+            }
+            match key {
+                "mode" => options.mode = Some(parse_octal_mode(value)?),
+                "size" => {
+                    if let Some(percent) = value.strip_suffix('%') {
+                        options.size = None;
+                        options.size_percent = Some(parse_percent(percent)?);
+                    } else {
+                        options.size_percent = None;
+                        options.size = Some(parse_size(value)?);
+                    }
+                }
+                "uid" => options.uid = Some(parse_decimal_u32(value)?),
+                "gid" => options.gid = Some(parse_decimal_u32(value)?),
+                "nr_inodes" => options.nr_inodes = Some(parse_positive_count(value)?),
+                _ => {}
+            }
+            Ok(())
+        }
+        FsContextOption::Binary(key) | FsContextOption::Path(key, _) | FsContextOption::Fd(key) => {
+            if key.is_empty() || !is_linux_tmpfs_option(key) {
+                return Err(KernelError::InvalidArgument);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn linux_fs_context_apply_flag(key: &str, flags: &mut MountFlags) -> KernelResult<()> {
+    if key.is_empty() || !is_proc_option(key) {
+        return Err(KernelError::InvalidArgument);
+    }
+    apply_linux_flag_option(flags, key);
+    Ok(())
+}
+
+fn linux_fs_context_mount_name(fstype: &str) -> Option<&'static str> {
+    match fstype {
+        "proc" => Some("proc"),
+        "sysfs" => Some("sysfs"),
+        _ => None,
+    }
+}
+
+fn create_file(vfs: &Vfs, path: &str, mode: u32, contents: &[u8]) -> KernelResult<()> {
+    let inode = vfs.create(path, Mode::new(mode))?;
+    if !contents.is_empty() {
+        inode.write(0, contents)?;
+    }
+    Ok(())
+}
+
+fn linux_root_layout(vfs: &mut Vfs) -> KernelResult<()> {
+    for directory in [
+        "/etc", "/tmp", "/run", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host",
+    ] {
+        vfs.mkdir(directory, Mode::new(0o755))?;
+    }
+    vfs.mkdir("/dev", Mode::new(0o755))?;
+    vfs.mount_fs("/dev", &DevFs::new(), "devtmpfs", MountFlags::empty())?;
+    vfs.mkdir("/mnt", Mode::new(0o555))?;
+    create_file(vfs, "/hello.txt", 0o644, b"hello from tmpfs\n")?;
+    create_file(vfs, "/motd", 0o644, b"welcome to kavrion\n")?;
     for directory in ["/sys", "/sys/fs", "/sys/fs/cgroup"] {
         vfs.mkdir(directory, Mode::new(0o755))?;
     }
@@ -363,7 +697,52 @@ fn linux_root_layout(vfs: &mut Vfs) -> KernelResult<()> {
         create_bootstrap_file(vfs, &format!("/bin/{name}"), 0o755)?;
     }
     create_bootstrap_file(vfs, "/bin/echo", 0o755)?;
+    match setup_linux_cpio(vfs) {
+        Ok(()) => crate::kernel_services::console::EARLY_CONSOLE.write_str("kernel: cpio ok\n"),
+        Err(_) => crate::kernel_services::console::EARLY_CONSOLE.write_str("kernel: cpio error\n"),
+    }
+    match setup_linux_overlay(vfs) {
+        Ok(()) => crate::kernel_services::console::EARLY_CONSOLE.write_str("kernel: overlay ok\n"),
+        Err(_) => {
+            crate::kernel_services::console::EARLY_CONSOLE.write_str("kernel: overlay error\n")
+        }
+    }
     Ok(())
+}
+
+fn setup_linux_cpio(vfs: &mut Vfs) -> KernelResult<()> {
+    let bytes = crate::kernel_services::init::initramfs().ok_or(KernelError::NotFound)?;
+    let archive = crate::kernel_services::libs::cpio::CpioArchive::parse(bytes)
+        .map_err(|_| KernelError::Corrupted)?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for entry in archive.entries() {
+        entries.push(CpioEntrySpec {
+            name: entry.name,
+            mode: entry.mode,
+            data: entry.data,
+        });
+    }
+    for (target, prefix) in [("/usr", "usr"), ("/lib", "lib"), ("/lib64", "lib64")] {
+        let filesystem = CpioFs::new(prefix, &entries)?;
+        vfs.mount_fs(target, &filesystem, "initramfs", MountFlags::RDONLY)?;
+    }
+    Ok(())
+}
+
+fn setup_linux_overlay(vfs: &mut Vfs) -> KernelResult<()> {
+    let lower_fs = Tmpfs::new();
+    let upper_fs = Tmpfs::new();
+    let work_fs = Tmpfs::new();
+    let lower = lower_fs.root();
+    let upper = upper_fs.root();
+    let work = work_fs.root();
+    let hello = lower.create("hello.txt", Mode::new(0o644))?;
+    hello.write(0, b"hello from overlay\n")?;
+    let dir = lower.mkdir("dir", Mode::new(0o755))?;
+    let a = dir.create("a", Mode::new(0o644))?;
+    a.write(0, b"a\n")?;
+    let overlay = OverlayFs::new(lower, upper, work)?;
+    vfs.mount_fs("/overlay", &overlay, "overlay", MountFlags::empty())
 }
 
 fn create_bootstrap_file(vfs: &mut Vfs, path: &str, mode: u32) -> KernelResult<()> {
@@ -380,6 +759,25 @@ fn linux_virtual_mount(
     data: &str,
 ) -> KernelResult<bool> {
     match fstype {
+        "tmpfs" => {
+            let options = parse_linux_tmpfs_options(data)?;
+            let filesystem = Tmpfs::with_options(options);
+            vfs::mount_filesystem(target, source, &filesystem, mount_flags, "")?;
+            Ok(true)
+        }
+        "devtmpfs" => {
+            vfs::mount_filesystem(target, source, &DevFs::new(), mount_flags, "")?;
+            Ok(true)
+        }
+        "overlay" => {
+            let options = parse_linux_overlay_options(data)?;
+            let lower = vfs::inode_at(&options.lower)?;
+            let upper = vfs::inode_at(&options.upper)?;
+            let work = vfs::inode_at(&options.work)?;
+            let overlay = OverlayFs::new(lower, upper, work)?;
+            vfs::mount_filesystem(target, source, &overlay, mount_flags, "")?;
+            Ok(true)
+        }
         "proc" => {
             crate::kernel_services::proc_backend::install();
             vfs::mount_filesystem(target, source, &ProcFs::new(), mount_flags, data)?;
@@ -591,6 +989,7 @@ fn linux_fs_context_realize(
 /// Install Linux root layout, virtual filesystems, mount policy and fs context
 /// hooks into the neutral kernel services.
 pub(crate) fn install_hooks() {
+    super::path::install_hooks();
     vfs::set_root_layout_hook(linux_root_layout);
     vfs::set_virtual_mount_hook(linux_virtual_mount);
     vfs::set_unmount_hook(linux_unmount_cleanup);
@@ -599,10 +998,14 @@ pub(crate) fn install_hooks() {
     permissions::set_mknod_authorization_hook(linux_mknod_authorization);
     vfs::set_socket_node_mode_hook(linux_socket_node_mode);
     super::fd_seals::install_hooks();
+    crate::kernel_services::fs::tmpfs::set_mount_option_parser(parse_linux_tmpfs_options);
     crate::kernel_services::fd::set_fs_context_hook(FsContextHook {
         support: linux_fs_context_support,
         validate: linux_fs_context_validate,
         realize: linux_fs_context_realize,
+        mount_name: linux_fs_context_mount_name,
+        tmpfs_option: linux_tmpfs_option,
+        apply_flag: linux_fs_context_apply_flag,
     });
 }
 

@@ -24,7 +24,7 @@ use kavrion_abi::types::Mode;
 use crate::kernel_services::fs::vfs::{FileType, S_IFLNK, S_IFREG};
 
 use super::catalog::{Class, Device, DeviceKind};
-use super::input::INPUT_KEY_WORDS;
+use super::input::{FF_BITMAP_WORDS, InputBitmap, KEY_BITMAP_WORDS};
 
 /// Read-only attribute file mode.
 pub(super) const ATTR_MODE: u32 = S_IFREG | 0o444;
@@ -294,7 +294,9 @@ impl Attribute {
                 _ => None,
             },
             Self::Type => match &device.kind {
-                DeviceKind::Net { info } => Some(format!("{}\n", info.arp_type).into_bytes()),
+                DeviceKind::Net { info } => Some(
+                    format!("{}\n", super::net::device_type_number(info.device_type)).into_bytes(),
+                ),
                 _ => None,
             },
             Self::Address => match &device.kind {
@@ -316,7 +318,9 @@ impl Attribute {
                 _ => None,
             },
             Self::Flags => match &device.kind {
-                DeviceKind::Net { info } => Some(format!("0x{:x}\n", info.flags).into_bytes()),
+                DeviceKind::Net { info } => Some(
+                    format!("0x{:x}\n", super::net::link_flags_number(info.flags)).into_bytes(),
+                ),
                 _ => None,
             },
             Self::Mtu => match &device.kind {
@@ -324,7 +328,9 @@ impl Attribute {
                 _ => None,
             },
             Self::OperState => match &device.kind {
-                DeviceKind::Net { info } => Some(format!("{}\n", info.operstate).into_bytes()),
+                DeviceKind::Net { info } => {
+                    Some(format!("{}\n", super::net::operstate_name(info.operstate)).into_bytes())
+                }
                 _ => None,
             },
             Self::Carrier => match &device.kind {
@@ -356,9 +362,7 @@ impl Attribute {
                 _ => None,
             },
             Self::Properties => match &device.kind {
-                DeviceKind::Input { info, .. } => {
-                    Some(format!("{:x}\n", info.prop_bits).into_bytes())
-                }
+                DeviceKind::Input { info, .. } => Some(format_bitmap(&info.prop_bits, 1)),
                 _ => None,
             },
             Self::Active => device
@@ -373,9 +377,10 @@ impl Attribute {
                     text
                 }),
             Self::Status => match &device.kind {
-                DeviceKind::DrmConnector { info } => {
-                    Some(format!("{}\n", info.status).into_bytes())
-                }
+                DeviceKind::DrmConnector { info } => Some(
+                    format!("{}\n", super::drm_connectors::status_name(info.connection))
+                        .into_bytes(),
+                ),
                 _ => None,
             },
             Self::Modes => match &device.kind {
@@ -402,7 +407,9 @@ impl Attribute {
                 _ => None,
             },
             Self::Dpms => match &device.kind {
-                DeviceKind::DrmConnector { info } => Some(format!("{}\n", info.dpms).into_bytes()),
+                DeviceKind::DrmConnector { info } => {
+                    Some(format!("{}\n", super::drm_connectors::dpms_name(info.dpms)).into_bytes())
+                }
                 _ => None,
             },
         }
@@ -545,15 +552,15 @@ impl SubAttr {
             return None;
         };
         let bytes = match self {
-            Self::Ev => format!("{:x}\n", info.ev_bits).into_bytes(),
-            Self::Key => format_bitmap(&info.key_bits),
-            Self::Rel => format!("{:x}\n", info.rel_bits).into_bytes(),
-            Self::Abs => format!("{:x}\n", info.abs_bits).into_bytes(),
-            Self::Msc => format!("{:x}\n", info.msc_bits).into_bytes(),
-            Self::Sw => format!("{:x}\n", info.sw_bits).into_bytes(),
-            Self::Led => format!("{:x}\n", info.led_bits).into_bytes(),
-            Self::Snd => format!("{:x}\n", info.snd_bits).into_bytes(),
-            Self::Ff => format!("{:x}\n", info.ff_bits).into_bytes(),
+            Self::Ev => format_bitmap(&info.ev_bits, 1),
+            Self::Key => format_bitmap(&info.key_bits, KEY_BITMAP_WORDS),
+            Self::Rel => format_bitmap(&info.rel_bits, 1),
+            Self::Abs => format_bitmap(&info.abs_bits, 1),
+            Self::Msc => format_bitmap(&info.msc_bits, 1),
+            Self::Sw => format_bitmap(&info.sw_bits, 1),
+            Self::Led => format_bitmap(&info.led_bits, 1),
+            Self::Snd => format_bitmap(&info.snd_bits, 1),
+            Self::Ff => format_bitmap(&info.ff_bits, FF_BITMAP_WORDS),
             Self::Bustype => format!("{:04x}\n", info.bustype).into_bytes(),
             Self::Vendor => format!("{:04x}\n", info.vendor).into_bytes(),
             Self::Product => format!("{:04x}\n", info.product).into_bytes(),
@@ -654,16 +661,18 @@ impl ParentAttr {
     }
 }
 
-/// Format a key bitmap the way Linux `input_print_bitmap` does: 64-bit words
-/// from the highest to the lowest, space-separated, newline terminated.
-fn format_bitmap(words: &[u64; INPUT_KEY_WORDS]) -> Vec<u8> {
+/// Format a capability bitmap the way Linux sysfs does: fixed-width 64-bit
+/// words from the highest to the lowest, space-separated, newline terminated.
+///
+/// Neutral bitmaps may carry any number of words; the Linux view pads missing
+/// high words with zero and truncates words beyond the attribute's Linux width.
+fn format_bitmap(bitmap: &InputBitmap, word_count: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut first = true;
-    for word in words.iter().rev() {
-        if !first {
+    for index in (0..word_count).rev() {
+        if index + 1 < word_count {
             out.push(b' ');
         }
-        first = false;
+        let word = bitmap.word(index);
         out.extend_from_slice(format!("{word:x}").as_bytes());
     }
     out.push(b'\n');

@@ -24,7 +24,7 @@ use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::timer;
 use kernel_core::sync::SpinLock;
 
-use crate::dispatch::user::{read_user, user_slice_mut, write_user};
+use crate::dispatch::user::{read_user, validate_user_write};
 use crate::kernel_services::process::MAX_PROCESSES;
 
 #[cfg(test)]
@@ -114,7 +114,7 @@ pub(in crate::dispatch) fn complete_interrupted_sleep() {
     let now = monotonic_nanos();
     if now < entry.deadline_ns {
         let remaining = nanos_to_timespec(entry.deadline_ns - now);
-        let _ = write_user(entry.remain_ptr, remaining);
+        let _ = super::write_user_bytes(entry.remain_ptr, &super::timespec_bytes(remaining));
     }
 }
 
@@ -144,7 +144,7 @@ fn deliverable_pending() -> bool {
 
 /// Validate the optional `remain` pointer up front.
 fn check_remain(ptr: u64) -> Result<(), Errno> {
-    if ptr == 0 || user_slice_mut(ptr, size_of::<Timespec>()).is_some() {
+    if ptr == 0 || validate_user_write(ptr, size_of::<Timespec>()) {
         Ok(())
     } else {
         Err(Errno::EFAULT)
@@ -160,7 +160,10 @@ fn sleep_until(deadline_ns: u64, remain_ptr: u64) -> i64 {
     let slot = sleep_slot();
     if deliverable_pending() {
         if remain_ptr != 0 {
-            let _ = write_user(remain_ptr, nanos_to_timespec(deadline_ns - now_ns));
+            let _ = super::write_user_bytes(
+                remain_ptr,
+                &super::timespec_bytes(nanos_to_timespec(deadline_ns - now_ns)),
+            );
         }
         return Errno::EINTR.as_i64();
     }

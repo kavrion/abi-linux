@@ -1,8 +1,9 @@
 //! `/proc/sys` sysctl tree: kernel identity, VM/fs/net knobs and writable
 //! control files read by systemd and desktop services.
 //!
-//! The tree is table-driven. Dynamic values (`hostname`, `domainname`,
-//! `net.ipv4.ping_group_range`) route through the registered [`ProcBackend`];
+//! The tree is table-driven. Dynamic identity values (`hostname`,
+//! `domainname`) route through the registered [`ProcBackend`];
+//! `net.ipv4.ping_group_range` uses the Linux compatibility ping policy state;
 //! numeric knobs accept decimal writes and keep a bounded per-file override
 //! value; `kernel.core_pattern` keeps a small string buffer. Read-only files
 //! still reject writes and truncation with `ReadOnlyFilesystem`.
@@ -16,6 +17,7 @@ use kernel_core::{KernelError, KernelResult};
 
 use kavrion_abi::types::{Ino, Mode};
 
+use crate::dispatch::net::ping_group_range::{self, PING_GROUP_RANGE_MAX};
 use crate::kernel_services::fs::vfs::{DirEntry, FileType, S_IFDIR, S_IFREG};
 
 use super::copy_out;
@@ -28,9 +30,6 @@ const SYSCTL_WRITE_MODE: u32 = S_IFREG | 0o644;
 const HOSTNAME_MAX: usize = 64;
 const DEFAULT_HOSTNAME: &[u8] = b"kavrion";
 const DEFAULT_DOMAINNAME: &[u8] = b"(none)";
-/// Largest GID accepted by `net.ipv4.ping_group_range`.
-const PING_GROUP_RANGE_MAX: u32 = 0x7fff_ffff;
-const DEFAULT_PING_GROUP_RANGE: (u32, u32) = (0, PING_GROUP_RANGE_MAX);
 const CORE_PATTERN_MAX: usize = 127;
 const KNOB_OVERRIDE_SLOTS: usize = 64;
 
@@ -66,7 +65,6 @@ static HOSTNAME: SpinLock<NameBuffer<HOSTNAME_MAX>> =
     SpinLock::new(NameBuffer::new(DEFAULT_HOSTNAME));
 static DOMAINNAME: SpinLock<NameBuffer<HOSTNAME_MAX>> =
     SpinLock::new(NameBuffer::new(DEFAULT_DOMAINNAME));
-static PING_GROUP_RANGE: SpinLock<(u32, u32)> = SpinLock::new(DEFAULT_PING_GROUP_RANGE);
 static KNOB_OVERRIDES: SpinLock<[Option<u64>; KNOB_OVERRIDE_SLOTS]> =
     SpinLock::new([None; KNOB_OVERRIDE_SLOTS]);
 static CORE_PATTERN: SpinLock<NameBuffer<CORE_PATTERN_MAX>> =
@@ -496,9 +494,7 @@ impl SysNode {
             FileKind::CapLastCap => format!("{}\n", kavrion_abi::caps::LAST_CAP).into_bytes(),
             FileKind::BootId => format!("{}\n", boot_id_text()).into_bytes(),
             FileKind::PingGroupRange => {
-                let (low, high) = super::backend()
-                    .and_then(|backend| backend.ping_group_range())
-                    .unwrap_or_else(|| *PING_GROUP_RANGE.lock());
+                let (low, high) = ping_group_range::ping_group_range();
                 format!("{low} {high}\n").into_bytes()
             }
             FileKind::Numeric(default) => {
@@ -578,13 +574,7 @@ impl SysNode {
             }
             FileKind::PingGroupRange => {
                 let (low, high) = parse_ping_group_range(data)?;
-                if let Some(backend) = super::backend()
-                    && let Some(result) = backend.set_ping_group_range(low, high)
-                {
-                    result?;
-                    return Ok(data.len());
-                }
-                *PING_GROUP_RANGE.lock() = (low, high);
+                ping_group_range::set_ping_group_range(low, high)?;
                 Ok(data.len())
             }
             FileKind::Numeric(_) | FileKind::PidMax => {

@@ -28,6 +28,7 @@ use abi_linux::ErrnoExt;
 use abi_linux::caps::{
     CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_PTRACE, CapUserData, CapUserHeader,
     LINUX_CAPABILITY_VERSION_2, LINUX_CAPABILITY_VERSION_3, capability_data_entries,
+    linux_cap_to_neutral, linux_mask_to_neutral_mask, neutral_mask_to_linux_mask,
 };
 use kernel_core::KernelResult;
 
@@ -156,7 +157,9 @@ fn capget_data(header: CapUserHeader) -> Result<[CapUserData; CAP_DATA_ENTRIES],
 /// Mirrors the ptrace-style credential match (real/effective/saved UIDs) and
 /// lets `CAP_SYS_PTRACE` or `CAP_SETPCAP` inspect other processes.
 pub(crate) fn may_read_remote_credentials(caller: &Credentials, target: &Credentials) -> bool {
-    if caller.has_cap_effective(CAP_SYS_PTRACE) || caller.has_cap_effective(CAP_SETPCAP) {
+    if has_linux_cap_effective(caller, CAP_SYS_PTRACE)
+        || has_linux_cap_effective(caller, CAP_SETPCAP)
+    {
         return true;
     }
     let caller_ids = [caller.uid, caller.euid];
@@ -237,9 +240,12 @@ const fn join(low: u32, high: u32) -> u64 {
 
 /// Encode the effective, permitted and inheritable sets into user data.
 fn encode(creds: &Credentials) -> [CapUserData; CAP_DATA_ENTRIES] {
-    let (effective_low, effective_high) = split(creds.caps.effective);
-    let (permitted_low, permitted_high) = split(creds.caps.permitted);
-    let (inheritable_low, inheritable_high) = split(creds.caps.inheritable);
+    let effective = neutral_mask_to_linux_mask(creds.caps.effective);
+    let permitted = neutral_mask_to_linux_mask(creds.caps.permitted);
+    let inheritable = neutral_mask_to_linux_mask(creds.caps.inheritable);
+    let (effective_low, effective_high) = split(effective);
+    let (permitted_low, permitted_high) = split(permitted);
+    let (inheritable_low, inheritable_high) = split(inheritable);
     [
         CapUserData {
             effective: effective_low,
@@ -254,11 +260,14 @@ fn encode(creds: &Credentials) -> [CapUserData; CAP_DATA_ENTRIES] {
     ]
 }
 
-/// Decode two version 3 entries into the three capability sets.
+/// Decode two version 3 entries into the three neutral capability sets.
+///
+/// Unknown Linux bits (`> CAP_LAST_CAP`) are truncated by
+/// [`linux_mask_to_neutral_mask`], matching `capget`/`capset` behavior.
 fn decode(data: [CapUserData; CAP_DATA_ENTRIES]) -> (u64, u64, u64) {
-    let effective = join(data[0].effective, data[1].effective);
-    let permitted = join(data[0].permitted, data[1].permitted);
-    let inheritable = join(data[0].inheritable, data[1].inheritable);
+    let effective = linux_mask_to_neutral_mask(join(data[0].effective, data[1].effective));
+    let permitted = linux_mask_to_neutral_mask(join(data[0].permitted, data[1].permitted));
+    let inheritable = linux_mask_to_neutral_mask(join(data[0].inheritable, data[1].inheritable));
     (effective, permitted, inheritable)
 }
 
@@ -303,9 +312,14 @@ fn apply_capset(
     Ok(new)
 }
 
+/// Whether `creds` holds the Linux capability `linux_cap` in its effective set.
+fn has_linux_cap_effective(creds: &Credentials, linux_cap: u32) -> bool {
+    linux_cap_to_neutral(linux_cap).is_some_and(|cap| creds.has_cap_effective(cap))
+}
+
 /// Whether the caller holds `CAP_SETPCAP` (root shortcut included).
 fn unrestricted(creds: &Credentials) -> bool {
-    creds.has_cap_effective(CAP_SETPCAP)
+    has_linux_cap_effective(creds, CAP_SETPCAP)
 }
 
 /// Map a kernel result to its errno.

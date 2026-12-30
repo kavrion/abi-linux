@@ -14,6 +14,14 @@ use super::abi::{
 };
 use crate::kernel_services::process::{self, MAX_PROCESSES};
 
+/// Maximum total classic BPF instructions across one task's filter path.
+///
+/// Mirrors Linux `MAX_INSNS_PER_PATH`; the accounting also charges the small
+/// per-program overhead used by the kernel path budget.
+pub const MAX_INSNS_PER_PATH: usize = 32768;
+/// Instruction accounting overhead for each installed filter.
+const PER_FILTER_OVERHEAD: usize = 4;
+
 /// Combined seccomp verdict for one syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeccompResult {
@@ -26,6 +34,15 @@ pub enum SeccompResult {
 }
 
 impl SeccompResult {
+    /// Whether any process slot currently has an installed seccomp filter.
+    ///
+    /// Dispatchers check this lock-free flag before reading the instruction
+    /// pointer from the syscall frame, keeping the no-filter path minimal.
+    #[inline]
+    pub fn filters_active() -> bool {
+        FILTERS_ACTIVE.load(Ordering::Acquire)
+    }
+
     fn precedence(self) -> u8 {
         match self {
             Self::KillProcess => 0,
@@ -48,6 +65,14 @@ impl SeccompSlot {
         Self {
             filters: Vec::new(),
         }
+    }
+
+    fn total_instructions(&self) -> usize {
+        self.filters.iter().fold(0usize, |total, filter| {
+            total
+                .saturating_add(filter.len())
+                .saturating_add(PER_FILTER_OVERHEAD)
+        })
     }
 }
 
@@ -331,7 +356,7 @@ pub fn run_program(filter: &[SockFilter], data: &SeccompData) -> SeccompResult {
 
 /// Evaluate every filter of the calling slot for one syscall.
 pub fn evaluate_syscall(nr: i32, args: [u64; 6], instruction_pointer: u64) -> SeccompResult {
-    if !FILTERS_ACTIVE.load(Ordering::Acquire) {
+    if !SeccompResult::filters_active() {
         return SeccompResult::Allow;
     }
     let slot = current_slot();
@@ -363,7 +388,10 @@ pub fn evaluate_syscall(nr: i32, args: [u64; 6], instruction_pointer: u64) -> Se
 
 /// Install a verified filter program, optionally across the thread group.
 pub fn install_filter(filter: Vec<SockFilter>, tsync: bool) -> KernelResult<()> {
-    let program: Arc<[SockFilter]> = Arc::from(filter);
+    if filter.len() > MAX_INSNS_PER_PATH {
+        return Err(KernelError::NoMemory);
+    }
+    let new_len = filter.len();
     let slots = if tsync {
         process::current_tgid_slots()?
     } else {
@@ -375,10 +403,32 @@ pub fn install_filter(filter: Vec<SockFilter>, tsync: bool) -> KernelResult<()> 
         slots
     };
     let mut guard = SECCOMP.lock();
+    // Preflight every target slot before mutating any filter chain so a
+    // rejected TSYNC attach cannot partially install. Existing filters each
+    // carry the per-program overhead, matching Linux `MAX_INSNS_PER_PATH`.
+    for slot in &slots {
+        let entry = guard.get(*slot).ok_or(KernelError::InvalidArgument)?;
+        let existing = entry.as_ref().map_or(0, |state| state.total_instructions());
+        if existing.saturating_add(new_len) > MAX_INSNS_PER_PATH {
+            return Err(KernelError::NoMemory);
+        }
+    }
+    let program: Arc<[SockFilter]> = Arc::from(filter);
+    // Reserve the chain entry fallibly before publishing the shared program.
     for slot in &slots {
         let entry = guard.get_mut(*slot).ok_or(KernelError::InvalidArgument)?;
         let state = entry.get_or_insert_with(SeccompSlot::new);
-        state.filters.push(Arc::clone(&program));
+        state
+            .filters
+            .try_reserve(1)
+            .map_err(|_| KernelError::NoMemory)?;
+    }
+    for slot in &slots {
+        if let Some(entry) = guard.get_mut(*slot)
+            && let Some(state) = entry.as_mut()
+        {
+            state.filters.push(Arc::clone(&program));
+        }
     }
     FILTERS_ACTIVE.store(true, Ordering::Release);
     Ok(())
@@ -427,13 +477,24 @@ pub fn inherit(parent_slot: usize, child_slot: usize) {
     if child_slot >= MAX_PROCESSES {
         return;
     }
-    let state = SECCOMP
-        .lock()
+    let mut guard = SECCOMP.lock();
+    let state = guard
         .get(parent_slot)
         .and_then(|entry| entry.as_ref())
         .cloned();
-    if let Some(entry) = SECCOMP.lock().get_mut(child_slot) {
+    let inherited = state
+        .as_ref()
+        .is_some_and(|state| !state.filters.is_empty());
+    if let Some(entry) = guard.get_mut(child_slot) {
         *entry = state;
+    }
+    if inherited {
+        FILTERS_ACTIVE.store(true, Ordering::Release);
+    } else if guard
+        .iter()
+        .all(|entry| entry.as_ref().is_none_or(|state| state.filters.is_empty()))
+    {
+        FILTERS_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -458,8 +519,18 @@ pub fn reset(slot: usize) {
     if slot >= MAX_PROCESSES {
         return;
     }
-    if let Some(entry) = SECCOMP.lock().get_mut(slot) {
-        *entry = None;
+    let mut guard = SECCOMP.lock();
+    let removed = match guard.get_mut(slot) {
+        Some(entry) => entry.take().is_some(),
+        None => false,
+    };
+    if removed {
+        let any = guard.iter().any(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|state| !state.filters.is_empty())
+        });
+        FILTERS_ACTIVE.store(any, Ordering::Release);
     }
 }
 
@@ -470,4 +541,67 @@ pub fn reset_all() {
         *entry = None;
     }
     FILTERS_ACTIVE.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use crate::kernel_services::process::test_support;
+    use kernel_core::task::TaskState;
+
+    fn ret_filter() -> SockFilter {
+        SockFilter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        }
+    }
+
+    fn setup() {
+        test_support::clear();
+        reset_all();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::set_current(0);
+    }
+
+    fn cleanup() {
+        reset_all();
+        test_support::clear();
+    }
+
+    #[test]
+    fn filters_active_tracks_install_reset_and_strict_mode() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        setup();
+        assert!(!SeccompResult::filters_active());
+        install_filter(alloc::vec![ret_filter()], false).unwrap();
+        assert!(SeccompResult::filters_active());
+        reset(0);
+        assert!(!SeccompResult::filters_active());
+        install_strict_filter().unwrap();
+        assert!(SeccompResult::filters_active());
+        cleanup();
+    }
+
+    #[test]
+    fn filter_path_instruction_budget_rejects_excess() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        setup();
+        let too_large = alloc::vec![ret_filter(); MAX_INSNS_PER_PATH + 1];
+        assert_eq!(install_filter(too_large, false), Err(KernelError::NoMemory));
+        assert!(!SeccompResult::filters_active());
+
+        let max_filter = alloc::vec![ret_filter(); BPF_MAXINSNS];
+        for _ in 0..7 {
+            install_filter(max_filter.clone(), false).unwrap();
+        }
+        assert_eq!(
+            install_filter(max_filter, false),
+            Err(KernelError::NoMemory)
+        );
+        // Rejected filters must leave the installed chain intact.
+        assert_eq!(evaluate_syscall(0, [0; 6], 0), SeccompResult::Allow);
+        cleanup();
+    }
 }

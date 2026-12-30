@@ -389,15 +389,204 @@ fn linux_root_layout_installs_system_directories_and_applets() {
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())
         .unwrap();
     linux_root_layout(&mut vfs).unwrap();
-    for directory in ["/proc", "/sys", "/sys/fs", "/sys/fs/cgroup"] {
+    for directory in [
+        "/etc",
+        "/tmp",
+        "/run",
+        "/bin",
+        "/overlay",
+        "/persist",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/host",
+        "/proc",
+        "/sys",
+        "/sys/fs",
+        "/sys/fs/cgroup",
+    ] {
         let inode = vfs.resolve(directory).unwrap();
         assert!(inode.file_type().is_dir(), "{directory}");
     }
+    assert_eq!(vfs.resolve("/mnt").unwrap().mode().get(), 0o040555);
     for applet in ["/bin/sh", "/bin/busybox", "/bin/echo"] {
         let inode = vfs.resolve(applet).unwrap();
         assert_eq!(inode.mode().get() & 0o170000, 0o100000, "{applet}");
         assert_ne!(inode.mode().get() & 0o111, 0, "{applet}");
     }
+    assert_eq!(vfs.resolve("/hello.txt").unwrap().size(), 17);
+    assert_eq!(vfs.resolve("/motd").unwrap().size(), 19);
+    assert_eq!(
+        vfs.resolve("/overlay/hello.txt").unwrap().mode().get() & 0o170000,
+        0o100000
+    );
+}
+
+#[test]
+fn linux_tmpfs_option_translation_parses_typed_values() {
+    let options = parse_linux_tmpfs_options("mode=1777,size=4K").unwrap();
+    assert_eq!(options.mode, Some(Mode::new(0o1777)));
+    assert_eq!(options.size, Some(4096));
+    assert_eq!(options.root_permissions(), 0o1777);
+
+    let defaults = parse_linux_tmpfs_options("").unwrap();
+    assert_eq!(defaults.mode, None);
+    assert_eq!(defaults.root_permissions(), 0o755);
+
+    assert_eq!(parse_size("1M").unwrap(), 1024 * 1024);
+    assert_eq!(parse_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);
+    assert_eq!(parse_size("3k").unwrap(), 3 * 1024);
+    assert_eq!(parse_size("0").unwrap(), 0);
+    let percent = parse_linux_tmpfs_options("size=50%").unwrap();
+    assert_eq!(percent.size_percent, Some(50));
+    assert_eq!(
+        percent.resolved_size(),
+        Some(crate::kernel_services::fs::tmpfs::total_memory_bytes().saturating_mul(50) / 100)
+    );
+    assert_eq!(
+        parse_linux_tmpfs_options("nr_inodes=64k")
+            .unwrap()
+            .nr_inodes,
+        Some(64 * 1024)
+    );
+    assert_eq!(
+        parse_linux_tmpfs_options("nr_inodes=1m").unwrap().nr_inodes,
+        Some(1024 * 1024)
+    );
+    let numeric_after_percent = parse_linux_tmpfs_options("size=50%,size=4K").unwrap();
+    assert_eq!(numeric_after_percent.size, Some(4096));
+    assert_eq!(numeric_after_percent.size_percent, None);
+    assert_eq!(parse_octal_mode("0755").unwrap(), Mode::new(0o755));
+    assert_eq!(parse_octal_mode("1777").unwrap(), Mode::new(0o1777));
+
+    let parsed = parse_linux_tmpfs_options("uid=1000,gid=1000,nr_inodes=10,ro,size=512").unwrap();
+    assert_eq!(parsed.mode, None);
+    assert_eq!(parsed.size, Some(512));
+    assert_eq!(parsed.uid, Some(1000));
+    assert_eq!(parsed.gid, Some(1000));
+    assert_eq!(parsed.nr_inodes, Some(10));
+    assert_eq!(parse_decimal_u32("4294967295").unwrap(), u32::MAX);
+    let duplicate = parse_linux_tmpfs_options("size=1K,size=2K,uid=0,uid=7").unwrap();
+    assert_eq!(duplicate.size, Some(2048));
+    assert_eq!(duplicate.uid, Some(7));
+}
+
+#[test]
+fn linux_tmpfs_option_translation_rejects_invalid_values() {
+    for data in [
+        "mode=",
+        "mode",
+        "mode=888",
+        "mode=77777",
+        "mode=0x755",
+        "mode=-1",
+        "size=",
+        "size",
+        "size=abc",
+        "size=4T",
+        "size=12KB",
+        "size=-1",
+        "size=999999999999999999999999999",
+        "size=18446744073709551615G",
+        "uid=",
+        "uid",
+        "uid=abc",
+        "uid=-1",
+        "uid=4294967296",
+        "gid=",
+        "gid=1K",
+        "gid=4294967296",
+        "nr_inodes=",
+        "nr_inodes",
+        "nr_inodes=0",
+        "nr_inodes=abc",
+        "nr_inodes=-1",
+        "nr_inodes=0K",
+        "nr_inodes=18446744073709551616",
+        "size=0%",
+        "size=101%",
+        "size=-5%",
+        "size=%",
+        "size=50%x",
+    ] {
+        assert_eq!(
+            parse_linux_tmpfs_options(data).err(),
+            Some(KernelError::InvalidArgument),
+            "{data}"
+        );
+    }
+    assert_eq!(
+        parse_size(&format!("{}G", u64::MAX)).err(),
+        Some(KernelError::InvalidArgument)
+    );
+}
+
+#[test]
+fn linux_tmpfs_fsconfig_option_hook_validates_names_and_flags() {
+    let mut options = TmpfsMountOptions::default();
+    let mut flags = MountFlags::empty();
+    linux_tmpfs_option(
+        FsContextOption::String("mode", "1777"),
+        &mut options,
+        &mut flags,
+    )
+    .unwrap();
+    linux_tmpfs_option(
+        FsContextOption::String("uid", "1000"),
+        &mut options,
+        &mut flags,
+    )
+    .unwrap();
+    linux_tmpfs_option(FsContextOption::Flag("nosuid"), &mut options, &mut flags).unwrap();
+    linux_tmpfs_option(FsContextOption::Flag("ro"), &mut options, &mut flags).unwrap();
+    assert_eq!(options.mode, Some(Mode::new(0o1777)));
+    assert_eq!(options.uid, Some(1000));
+    assert!(flags.contains(MountFlags::NOSUID));
+    assert!(flags.contains(MountFlags::RDONLY));
+
+    linux_tmpfs_option(FsContextOption::Flag("rw"), &mut options, &mut flags).unwrap();
+    assert!(!flags.contains(MountFlags::RDONLY));
+
+    assert_eq!(
+        linux_tmpfs_option(
+            FsContextOption::String("nope", "1"),
+            &mut options,
+            &mut flags,
+        )
+        .unwrap_err(),
+        KernelError::InvalidArgument
+    );
+}
+
+#[test]
+fn linux_overlay_option_translation_parses_paths_and_rejects_bad_data() {
+    let parsed =
+        parse_linux_overlay_options("lowerdir=/lower,upperdir=/upper,workdir=/work").unwrap();
+    assert_eq!(parsed.lower, "/lower");
+    assert_eq!(parsed.upper, "/upper");
+    assert_eq!(parsed.work, "/work");
+
+    assert_eq!(
+        parse_linux_overlay_options("lowerdir=/lower,upperdir=/upper").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        parse_linux_overlay_options("lowerdir=/a:/b,upperdir=/upper,workdir=/work").unwrap_err(),
+        KernelError::NotSupported
+    );
+    assert_eq!(
+        parse_linux_overlay_options("lowerdir=/lower,upperdir=/upper,workdir=/work,index=on")
+            .unwrap_err(),
+        KernelError::NotSupported
+    );
+    assert_eq!(
+        parse_linux_overlay_options("lowerdir=/lower,upperdir=,workdir=/work").unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        parse_linux_overlay_options("lowerdir,upperdir=/upper,workdir=/work").unwrap_err(),
+        KernelError::InvalidArgument
+    );
 }
 
 #[test]

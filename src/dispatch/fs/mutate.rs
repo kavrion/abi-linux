@@ -4,7 +4,9 @@ use abi_linux::ErrnoExt;
 use alloc::string::String;
 
 use crate::kernel_services::fs::path::MAX_PATH_LEN;
+use crate::kernel_services::vfs::permissions::{TimeChange, check_utimes};
 use abi_linux::Errno;
+use abi_linux::flags::OpenFlags;
 use abi_linux::structs::Timespec;
 use abi_linux::types::{Mode, at};
 use kernel_core::KernelError;
@@ -403,6 +405,34 @@ pub(crate) fn sys_fchownat(dirfd: u64, ptr: u64, uid: u64, gid: u64, flags: u64)
     }
 }
 
+fn set_times_fd(
+    slot: usize,
+    fd: u64,
+    atime: Option<Timespec>,
+    mtime: Option<Timespec>,
+    change: TimeChange,
+    allow_opath: bool,
+) -> i64 {
+    let inode = match crate::kernel_services::vfs::fd_inode(slot, fd) {
+        Ok(inode) => inode,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    let flags = match crate::kernel_services::fd::fd_status_flags(slot, fd) {
+        Ok(flags) => flags,
+        Err(error) => return error.as_errno().as_i64(),
+    };
+    if flags & OpenFlags::PATH.bits() != 0 && !allow_opath {
+        return Errno::EBADF.as_i64();
+    }
+    if let Err(error) = check_utimes(inode.as_ref(), change) {
+        return error.as_errno().as_i64();
+    }
+    match inode.set_times(atime, mtime) {
+        Ok(()) => 0,
+        Err(error) => error.as_errno().as_i64(),
+    }
+}
+
 /// `utimensat(dirfd, path, times, flags)`.
 pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) -> i64 {
     const AT_SYMLINK_NOFOLLOW: u64 = at::SYMLINK_NOFOLLOW as u64;
@@ -412,17 +442,24 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
     }
     const UTIME_NOW: i64 = (1 << 30) - 1;
     const UTIME_OMIT: i64 = (1 << 30) - 2;
-    let (atime, mtime) = if times_ptr == 0 {
+    let (atime, mtime, change) = if times_ptr == 0 {
         let now = current_timespec();
-        (Some(now), Some(now))
+        (Some(now), Some(now), TimeChange::Current)
     } else {
-        let atime = match super::super::user::read_user::<Timespec>(times_ptr) {
+        let raw_atime = match super::super::user::read_user::<Timespec>(times_ptr) {
             Ok(time) => time,
             Err(errno) => return errno.as_i64(),
         };
-        let mtime = match super::super::user::read_user::<Timespec>(times_ptr + 16) {
+        let raw_mtime = match super::super::user::read_user::<Timespec>(times_ptr + 16) {
             Ok(time) => time,
             Err(errno) => return errno.as_i64(),
+        };
+        let change = if raw_atime.tv_nsec == UTIME_OMIT && raw_mtime.tv_nsec == UTIME_OMIT {
+            TimeChange::Omit
+        } else if raw_atime.tv_nsec == UTIME_NOW && raw_mtime.tv_nsec == UTIME_NOW {
+            TimeChange::Current
+        } else {
+            TimeChange::Explicit
         };
         let now = current_timespec();
         let convert = |time: Timespec| match time.tv_nsec {
@@ -430,7 +467,7 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
             UTIME_NOW => Some(now),
             _ => Some(time),
         };
-        (convert(atime), convert(mtime))
+        (convert(raw_atime), convert(raw_mtime), change)
     };
     // `futimens` reaches the kernel as `utimensat(fd, NULL, times, 0)`.
     if ptr == 0 {
@@ -444,14 +481,7 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
         let slot = crate::kernel_services::process::current_resource_slot()
             .or_else(crate::kernel_services::process::current_index)
             .unwrap_or(0);
-        let inode = match crate::kernel_services::vfs::fd_inode(slot, fd as u64) {
-            Ok(inode) => inode,
-            Err(error) => return error.as_errno().as_i64(),
-        };
-        return match inode.set_times(atime, mtime) {
-            Ok(()) => 0,
-            Err(error) => error.as_errno().as_i64(),
-        };
+        return set_times_fd(slot, fd as u64, atime, mtime, change, false);
     }
     let path = match read_path(ptr) {
         Ok(path) => path,
@@ -468,13 +498,7 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
         let slot = crate::kernel_services::process::current_resource_slot()
             .or_else(crate::kernel_services::process::current_index)
             .unwrap_or(0);
-        return match crate::kernel_services::vfs::fd_inode(slot, fd as u64) {
-            Ok(inode) => match inode.set_times(atime, mtime) {
-                Ok(()) => 0,
-                Err(error) => error.as_errno().as_i64(),
-            },
-            Err(error) => error.as_errno().as_i64(),
-        };
+        return set_times_fd(slot, fd as u64, atime, mtime, change, true);
     }
     let absolute = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         resolve_dirfd_nofollow(decode_dirfd(dirfd), &path)
@@ -486,9 +510,13 @@ pub(crate) fn sys_utimensat(dirfd: u64, ptr: u64, times_ptr: u64, flags: u64) ->
         Err(errno) => return errno.as_i64(),
     };
     let result = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        crate::kernel_services::vfs::set_times_nofollow(&absolute, atime, mtime)
+        crate::kernel_services::vfs::permissions::set_times_nofollow_with_policy(
+            &absolute, atime, mtime, change,
+        )
     } else {
-        crate::kernel_services::vfs::set_times(&absolute, atime, mtime)
+        crate::kernel_services::vfs::permissions::set_times_with_policy(
+            &absolute, atime, mtime, change,
+        )
     };
     match result {
         Ok(()) => 0,
@@ -693,5 +721,214 @@ pub(crate) fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
     match crate::kernel_services::fd::fd_fallocate(slot, fd, keep_size, offset as u64, len as u64) {
         Ok(()) => 0,
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::dispatch;
+    use crate::kernel_services::process::test_support;
+    use crate::kernel_services::process::{CapabilitySets, Credentials};
+    use crate::kernel_services::vfs::{self, TEST_LOCK};
+    use abi_linux::structs::Timespec;
+    use abi_linux::syscall::nr;
+    use kernel_core::task::TaskState;
+
+    const PAGE_BASE: usize = 0x0090_0000;
+
+    fn unmap_page(page: u64) {
+        use core::ffi::c_void;
+        unsafe extern "C" {
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+        // SAFETY: the caller mapped this page via `scratch_page`.
+        let _ = unsafe { munmap(page as *mut c_void, 0x1000) };
+    }
+
+    fn scratch_page() -> u64 {
+        use core::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+        }
+        static PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let current = PAGE.load(core::sync::atomic::Ordering::Relaxed);
+        if current != 0 {
+            return current;
+        }
+        // SAFETY: test-only fixed anonymous mapping in the low user window.
+        let ptr = unsafe {
+            mmap(
+                PAGE_BASE as *mut c_void,
+                0x1000,
+                1 | 2,
+                0x02 | 0x20 | 0x10_0000,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr as isize, -1);
+        PAGE.store(ptr as u64, core::sync::atomic::Ordering::Relaxed);
+        ptr as u64
+    }
+
+    fn write_bytes(page: u64, offset: usize, bytes: &[u8]) {
+        // SAFETY: offset stays inside the mapped scratch page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (page + offset as u64) as *mut u8,
+                bytes.len(),
+            );
+        }
+    }
+
+    fn write_times(page: u64, offset: usize, atime: Timespec, mtime: Timespec) {
+        write_bytes(page, offset, &atime.tv_sec.to_le_bytes());
+        write_bytes(page, offset + 8, &atime.tv_nsec.to_le_bytes());
+        write_bytes(page, offset + 16, &mtime.tv_sec.to_le_bytes());
+        write_bytes(page, offset + 24, &mtime.tv_nsec.to_le_bytes());
+    }
+
+    fn nonroot() -> Credentials {
+        let mut creds = Credentials::root();
+        creds.uid = 1000;
+        creds.euid = 1000;
+        creds.suid = 1000;
+        creds.gid = 1000;
+        creds.egid = 1000;
+        creds.sgid = 1000;
+        creds.fsuid = 1000;
+        creds.fsgid = 1000;
+        creds.caps = CapabilitySets::empty();
+        creds.caps.bounding = CapabilitySets::ALL_KNOWN;
+        creds
+    }
+
+    fn setup() {
+        crate::dispatch::install_kernel_hooks();
+        vfs::init().unwrap();
+        vfs::fd_close_all(0);
+        test_support::clear();
+        vfs::reset_namespaces();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::set_current(0);
+        test_support::set_credentials(0, Credentials::root());
+        vfs::fd_init(0).unwrap();
+        let _ = vfs::unlink("/utime-file");
+    }
+
+    fn cleanup() {
+        test_support::set_credentials(0, Credentials::root());
+        let _ = vfs::unlink("/utime-file");
+        vfs::reset_namespaces();
+        test_support::clear();
+        vfs::fd_close_all(0);
+        let _ = vfs::fd_init(0);
+    }
+
+    #[test]
+    fn utimensat_and_futimens_enforce_permissions_and_reject_o_path() {
+        let _vfs_lock = TEST_LOCK.lock();
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        setup();
+        const UTIME_NOW: i64 = (1 << 30) - 1;
+        const UTIME_OMIT: i64 = (1 << 30) - 2;
+        let page = scratch_page();
+        let path_ptr = page;
+        let empty_ptr = page + 0x040;
+        let times_ptr = page + 0x080;
+        write_bytes(page, 0x000, b"/utime-file\0");
+        write_bytes(page, 0x040, b"\0");
+        let at_fdcwd = at::FDCWD as i64 as u64;
+        let at_empty_path = at::EMPTY_PATH as u64;
+
+        let fd = vfs::open(
+            "/utime-file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            Mode::new(0o600),
+        )
+        .unwrap();
+        vfs::close(fd).unwrap();
+        let base = Timespec::new(10, 20);
+        vfs::set_times("/utime-file", Some(base), Some(base)).unwrap();
+
+        test_support::set_credentials(0, nonroot());
+        let explicit = Timespec::new(12345, 67890);
+        write_times(page, 0x080, explicit, explicit);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            Errno::EPERM.as_i64()
+        );
+        assert_eq!(vfs::stat_path("/utime-file").unwrap().mtime, base);
+
+        let now = Timespec::new(0, UTIME_NOW);
+        write_times(page, 0x080, now, now);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            Errno::EACCES.as_i64()
+        );
+        let omit = Timespec::new(0, UTIME_OMIT);
+        write_times(page, 0x080, omit, omit);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            0
+        );
+        write_times(page, 0x080, now, omit);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            Errno::EPERM.as_i64()
+        );
+
+        test_support::set_credentials(0, Credentials::root());
+        vfs::chmod("/utime-file", Mode::new(0o666)).unwrap();
+        test_support::set_credentials(0, nonroot());
+        write_times(page, 0x080, explicit, explicit);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            Errno::EPERM.as_i64()
+        );
+        write_times(page, 0x080, now, now);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            0
+        );
+
+        test_support::set_credentials(0, Credentials::root());
+        vfs::chown("/utime-file", 1000, 1000).unwrap();
+        vfs::chmod("/utime-file", Mode::new(0o400)).unwrap();
+        test_support::set_credentials(0, nonroot());
+        let owned = Timespec::new(2222, 3333);
+        write_times(page, 0x080, owned, owned);
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, at_fdcwd, path_ptr, times_ptr, 0, 0, 0,),
+            0
+        );
+        assert_eq!(vfs::stat_path("/utime-file").unwrap().mtime, owned);
+
+        test_support::set_credentials(0, Credentials::root());
+        let opath = vfs::open("/utime-file", OpenFlags::PATH, Mode::new(0)).unwrap();
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, opath, 0, 0, 0, 0, 0),
+            Errno::EBADF.as_i64()
+        );
+        assert_eq!(
+            dispatch(nr::UTIMENSAT, opath, empty_ptr, 0, at_empty_path, 0, 0,),
+            0
+        );
+        vfs::close(opath).unwrap();
+        let writable = vfs::open("/utime-file", OpenFlags::RDWR, Mode::new(0)).unwrap();
+        test_support::set_credentials(0, nonroot());
+        assert_eq!(dispatch(nr::UTIMENSAT, writable, 0, 0, 0, 0, 0), 0);
+        vfs::close(writable).unwrap();
+        unmap_page(page);
+        cleanup();
     }
 }

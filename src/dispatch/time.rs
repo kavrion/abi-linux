@@ -15,7 +15,7 @@ use abi_linux::structs::{Itimerspec, Timespec, Timeval};
 use abi_linux::time::{CLOCK_REALTIME, NSEC_PER_SEC, tfd};
 use kernel_core::arch::x86_64::clock;
 
-use super::user::{read_user, user_slice_mut, write_user};
+use super::user::{read_user, user_slice_mut, validate_user_write};
 mod itimer;
 mod posix;
 mod settimeofday;
@@ -52,6 +52,40 @@ pub(crate) fn timespec_to_nanos(timespec: Timespec) -> Result<u64, Errno> {
     timer::timespec_to_nanos(timespec).map_err(Errno::from)
 }
 
+pub(super) fn write_user_bytes(ptr: u64, bytes: &[u8]) -> i64 {
+    let Some(mut buffer) = user_slice_mut(ptr, bytes.len()) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.copy_from_slice(bytes);
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
+}
+
+pub(super) fn timespec_bytes(value: Timespec) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&value.tv_sec.to_le_bytes());
+    bytes[8..16].copy_from_slice(&value.tv_nsec.to_le_bytes());
+    bytes
+}
+
+fn timeval_bytes(value: Timeval) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&value.tv_sec.to_le_bytes());
+    bytes[8..16].copy_from_slice(&value.tv_usec.to_le_bytes());
+    bytes
+}
+
+pub(super) fn itimerspec_bytes(value: Itimerspec) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0..8].copy_from_slice(&value.it_interval.tv_sec.to_le_bytes());
+    bytes[8..16].copy_from_slice(&value.it_interval.tv_nsec.to_le_bytes());
+    bytes[16..24].copy_from_slice(&value.it_value.tv_sec.to_le_bytes());
+    bytes[24..32].copy_from_slice(&value.it_value.tv_nsec.to_le_bytes());
+    bytes
+}
+
 /// Compute the current `timespec` for a supported clock.
 pub(super) fn nominal_timespec(clockid: i32) -> Result<Timespec, Errno> {
     timer::nominal_timespec(clockid).map_err(Errno::from)
@@ -63,7 +97,7 @@ pub(super) fn sys_clock_gettime(clockid: u64, ptr: u64) -> i64 {
         Ok(timespec) => timespec,
         Err(errno) => return errno.as_i64(),
     };
-    write_user(ptr, timespec)
+    write_user_bytes(ptr, &timespec_bytes(timespec))
 }
 
 /// `clock_getres(clockid, buf)`: resolution of the clock source.
@@ -72,12 +106,12 @@ pub(super) fn sys_clock_getres(clockid: u64, ptr: u64) -> i64 {
         Some(resolution) => resolution,
         None => return Errno::EINVAL.as_i64(),
     };
-    write_user(
+    write_user_bytes(
         ptr,
-        Timespec {
+        &timespec_bytes(Timespec {
             tv_sec: 0,
             tv_nsec: resolution,
-        },
+        }),
     )
 }
 
@@ -91,7 +125,7 @@ pub(super) fn sys_gettimeofday(ptr: u64) -> i64 {
         tv_sec: timespec.tv_sec,
         tv_usec: timespec.tv_nsec / 1_000,
     };
-    write_user(ptr, timeval)
+    write_user_bytes(ptr, &timeval_bytes(timeval))
 }
 
 /// Convert nanoseconds to a Linux `timeval` (seconds and microseconds).
@@ -107,7 +141,7 @@ pub(super) fn sys_getrusage(who: u64, usage: u64) -> i64 {
     if !(-1..=1).contains(&who) {
         return Errno::EINVAL.as_i64();
     }
-    let Some(buffer) = user_slice_mut(usage, 144) else {
+    let Some(mut buffer) = user_slice_mut(usage, 144) else {
         return Errno::EFAULT.as_i64();
     };
     buffer.fill(0);
@@ -123,7 +157,10 @@ pub(super) fn sys_getrusage(who: u64, usage: u64) -> i64 {
         buffer[16..24].copy_from_slice(&system_sec.to_le_bytes());
         buffer[24..32].copy_from_slice(&system_usec.to_le_bytes());
     }
-    0
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
 }
 
 /// `time(tloc)`: returns the current realtime seconds.
@@ -133,7 +170,7 @@ pub(super) fn sys_time(ptr: u64) -> i64 {
         Err(errno) => return errno.as_i64(),
     };
     if ptr != 0 {
-        let result = write_user(ptr, timespec.tv_sec);
+        let result = write_user_bytes(ptr, &timespec.tv_sec.to_le_bytes());
         if result != 0 {
             return result;
         }
@@ -206,7 +243,7 @@ pub(super) fn sys_timerfd_settime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u6
     if cancel_on_set && timerfd.clockid() != CLOCK_REALTIME {
         return Errno::EINVAL.as_i64();
     }
-    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerspec>()).is_none() {
+    if old_ptr != 0 && !validate_user_write(old_ptr, size_of::<Itimerspec>()) {
         return Errno::EFAULT.as_i64();
     }
     let set_flags = crate::kernel_services::fd::TimerfdSetFlags {
@@ -219,12 +256,12 @@ pub(super) fn sys_timerfd_settime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u6
         Err(error) => return error.as_errno().as_i64(),
     };
     if old_ptr != 0 {
-        return write_user(
+        return write_user_bytes(
             old_ptr,
-            Itimerspec {
+            &itimerspec_bytes(Itimerspec {
                 it_interval: old_interval,
                 it_value: old_value,
-            },
+            }),
         );
     }
     0
@@ -241,12 +278,12 @@ pub(super) fn sys_timerfd_gettime(fd: u64, curr_ptr: u64) -> i64 {
         Err(error) => return error.as_errno().as_i64(),
     };
     let (value, interval) = timerfd.gettime();
-    write_user(
+    write_user_bytes(
         curr_ptr,
-        Itimerspec {
+        &itimerspec_bytes(Itimerspec {
             it_interval: interval,
             it_value: value,
-        },
+        }),
     )
 }
 

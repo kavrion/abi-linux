@@ -10,7 +10,7 @@ use abi_linux::structs::{Itimerval, Timeval};
 use abi_linux::time::USEC_PER_SEC;
 use kernel_core::arch::monotonic_nanos;
 
-use crate::dispatch::user::{read_user, user_slice_mut, write_user};
+use crate::dispatch::user::{read_user, validate_user_write};
 use crate::kernel_services::timer;
 
 /// Nanoseconds in one second.
@@ -50,6 +50,15 @@ fn itimerval(remaining_ns: u64, interval_ns: u64) -> Itimerval {
     }
 }
 
+fn itimerval_bytes(value: Itimerval) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0..8].copy_from_slice(&value.it_interval.tv_sec.to_le_bytes());
+    bytes[8..16].copy_from_slice(&value.it_interval.tv_usec.to_le_bytes());
+    bytes[16..24].copy_from_slice(&value.it_value.tv_sec.to_le_bytes());
+    bytes[24..32].copy_from_slice(&value.it_value.tv_usec.to_le_bytes());
+    bytes
+}
+
 /// `getitimer(which, curr)`: report the remaining real interval timer.
 pub(crate) fn sys_getitimer(which: u64, ptr: u64) -> i64 {
     if which != ITIMER_REAL {
@@ -58,7 +67,7 @@ pub(crate) fn sys_getitimer(which: u64, ptr: u64) -> i64 {
     let now_ns = monotonic_nanos();
     let pid = crate::kernel_services::process::current_pid();
     let (remaining, interval) = timer::real_timer_state(pid, now_ns).unwrap_or((0, 0));
-    write_user(ptr, itimerval(remaining, interval))
+    super::write_user_bytes(ptr, &itimerval_bytes(itimerval(remaining, interval)))
 }
 
 /// `setitimer(which, new, old)`: arm, rearm or disarm the real timer.
@@ -81,7 +90,7 @@ pub(crate) fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
         Ok(nanos) => nanos,
         Err(errno) => return errno.as_i64(),
     };
-    if old_ptr != 0 && user_slice_mut(old_ptr, size_of::<Itimerval>()).is_none() {
+    if old_ptr != 0 && !validate_user_write(old_ptr, size_of::<Itimerval>()) {
         return Errno::EFAULT.as_i64();
     }
     if value_ns != 0 {
@@ -92,7 +101,10 @@ pub(crate) fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
     let (old_remaining, old_interval) = timer::real_timer_state(pid, now_ns).unwrap_or((0, 0));
     timer::set_real_timer(pid, now_ns, value_ns, interval_ns);
     if old_ptr != 0 {
-        let result = write_user(old_ptr, itimerval(old_remaining, old_interval));
+        let result = super::write_user_bytes(
+            old_ptr,
+            &itimerval_bytes(itimerval(old_remaining, old_interval)),
+        );
         if result != 0 {
             return result;
         }

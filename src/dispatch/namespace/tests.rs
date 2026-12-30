@@ -88,6 +88,7 @@ fn nonroot() -> Credentials {
 }
 
 fn setup() {
+    crate::dispatch::install_kernel_hooks();
     vfs::init().unwrap();
     vfs::fd_close_all(0);
     test_support::clear();

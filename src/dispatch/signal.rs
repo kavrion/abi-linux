@@ -2,7 +2,7 @@
 
 use abi_linux::Errno;
 use abi_linux::ErrnoExt;
-use abi_linux::signal::{SI_TKILL, SIGRTMAX, action as linux_action, sfd, sig};
+use abi_linux::signal::{self as abi, SI_TKILL, SIGRTMAX, action as linux_action, sfd, sig};
 use abi_linux::structs::Timespec;
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::mem::Frame;
@@ -14,8 +14,7 @@ use crate::kernel_services::signals::{
 
 use super::decode_pid;
 use super::user::{
-    read_user, read_user_u64, user_slice, user_slice_mut, user_slice_mut_for, write_user,
-    write_user_u64,
+    read_user, read_user_u64, user_slice, user_slice_mut, user_slice_mut_for, validate_user_write,
 };
 use super::{KERNEL_SIGSET_SIZE, SIGACTION_SIZE};
 
@@ -32,86 +31,48 @@ struct LinuxSigAction {
     mask: u64,
 }
 
+/// Explicit Linux signal number (1..=64) to neutral KNA-1 event table.
+///
+/// Index `n - 1` holds the Linux signal number `n` and its neutral event
+/// code. The table is exhaustive for every valid Linux signal, including
+/// `SIGSTKFLT`, `SIGVTALRM`, `SIGPROF`, `SIGIO`, `SIGPWR`, `SIGSYS`, the
+/// library-reserved realtime codes 32/33 and the realtime range 34..=64.
+/// Signal `0` is handled separately as the existence-check sentinel.
+#[rustfmt::skip]
+const SERVICE_SIGNAL_TABLE: [(u64, u64); 64] = [
+    (abi::SIGHUP as u64, service_signals::HANGUP), (abi::SIGINT as u64, service_signals::INTERRUPT), (abi::SIGQUIT as u64, service_signals::QUIT), (abi::SIGILL as u64, service_signals::ILLEGAL), (abi::SIGTRAP as u64, service_signals::TRAP), (abi::SIGABRT as u64, service_signals::ABORT), (abi::SIGBUS as u64, service_signals::BUS_ERROR), (abi::SIGFPE as u64, service_signals::FPU_ERROR), (abi::SIGKILL as u64, service_signals::KILL), (abi::SIGUSR1 as u64, service_signals::USER1), (abi::SIGSEGV as u64, service_signals::SEGV), (abi::SIGUSR2 as u64, service_signals::USER2), (abi::SIGPIPE as u64, service_signals::PIPE), (abi::SIGALRM as u64, service_signals::ALARM), (abi::SIGTERM as u64, service_signals::TERMINATE), (abi::SIGSTKFLT as u64, service_signals::STACK_FAULT),
+    (abi::SIGCHLD as u64, service_signals::CHILD), (abi::SIGCONT as u64, service_signals::CONTINUE), (abi::SIGSTOP as u64, service_signals::STOP), (abi::SIGTSTP as u64, service_signals::TSTP), (abi::SIGTTIN as u64, service_signals::TTIN), (abi::SIGTTOU as u64, service_signals::TTOU), (abi::SIGURG as u64, service_signals::URGENT), (abi::SIGXCPU as u64, service_signals::CPU_LIMIT), (abi::SIGXFSZ as u64, service_signals::FILE_LIMIT), (abi::SIGVTALRM as u64, service_signals::VIRTUAL_ALARM), (abi::SIGPROF as u64, service_signals::PROFILING), (abi::SIGWINCH as u64, service_signals::WINDOW_CHANGE), (abi::SIGIO as u64, service_signals::ASYNC_IO), (abi::SIGPWR as u64, service_signals::POWER), (abi::SIGSYS as u64, service_signals::SYSCALL_TRAP), (service_signals::REALTIME_RESERVED_LOW, service_signals::REALTIME_RESERVED_LOW),
+    (service_signals::REALTIME_RESERVED_HIGH, service_signals::REALTIME_RESERVED_HIGH), (abi::SIGRTMIN as u64, service_signals::REALTIME_MIN), (35, 35), (36, 36), (37, 37), (38, 38), (39, 39), (40, 40), (41, 41), (42, 42), (43, 43), (44, 44), (45, 45), (46, 46), (47, 47), (48, 48), (49, 49), (50, 50),
+    (51, 51), (52, 52), (53, 53), (54, 54), (55, 55), (56, 56), (57, 57), (58, 58), (59, 59), (60, 60), (61, 61), (62, 62), (63, 63), (abi::SIGRTMAX as u64, service_signals::REALTIME_MAX),
+];
 /// Translate a Linux signal number into the neutral service event code.
 ///
 /// Signal `0` is accepted as the existence-check sentinel and maps to `0`.
-/// The known Linux constants map explicitly to the service constants; any
-/// remaining number in the Linux range keeps the same internal code.
+/// Every Linux signal `1..=64` maps through [`SERVICE_SIGNAL_TABLE`]; values
+/// outside that range return `None`.
 pub(super) fn service_signal(linux: u64) -> Option<u64> {
-    use abi_linux::signal as abi;
-    let service = match linux {
-        x if x == abi::SIGHUP as u64 => service_signals::HANGUP,
-        x if x == abi::SIGINT as u64 => service_signals::INTERRUPT,
-        x if x == abi::SIGQUIT as u64 => service_signals::QUIT,
-        x if x == abi::SIGILL as u64 => service_signals::ILLEGAL,
-        x if x == abi::SIGTRAP as u64 => service_signals::TRAP,
-        x if x == abi::SIGABRT as u64 => service_signals::ABORT,
-        x if x == abi::SIGBUS as u64 => service_signals::BUS_ERROR,
-        x if x == abi::SIGFPE as u64 => service_signals::FPU_ERROR,
-        x if x == abi::SIGKILL as u64 => service_signals::KILL,
-        x if x == abi::SIGUSR1 as u64 => service_signals::USER1,
-        x if x == abi::SIGSEGV as u64 => service_signals::SEGV,
-        x if x == abi::SIGUSR2 as u64 => service_signals::USER2,
-        x if x == abi::SIGPIPE as u64 => service_signals::PIPE,
-        x if x == abi::SIGALRM as u64 => service_signals::ALARM,
-        x if x == abi::SIGTERM as u64 => service_signals::TERMINATE,
-        x if x == abi::SIGCHLD as u64 => service_signals::CHILD,
-        x if x == abi::SIGCONT as u64 => service_signals::CONTINUE,
-        x if x == abi::SIGSTOP as u64 => service_signals::STOP,
-        x if x == abi::SIGTSTP as u64 => service_signals::TSTP,
-        x if x == abi::SIGTTIN as u64 => service_signals::TTIN,
-        x if x == abi::SIGTTOU as u64 => service_signals::TTOU,
-        x if x == abi::SIGURG as u64 => service_signals::URGENT,
-        x if x == abi::SIGXCPU as u64 => service_signals::CPU_LIMIT,
-        x if x == abi::SIGXFSZ as u64 => service_signals::FILE_LIMIT,
-        x if x == abi::SIGWINCH as u64 => service_signals::WINDOW_CHANGE,
-        x if x == abi::SIGSYS as u64 => service_signals::SYSCALL_TRAP,
-        x if x == abi::SIGRTMIN as u64 => service_signals::REALTIME_MIN,
-        x if x == abi::SIGRTMAX as u64 => service_signals::REALTIME_MAX,
-        0 => 0,
-        x if x <= abi::SIGRTMAX as u64 => x,
-        _ => return None,
-    };
-    Some(service)
+    if linux == 0 {
+        return Some(0);
+    }
+    let index = usize::try_from(linux - 1).ok()?;
+    SERVICE_SIGNAL_TABLE.get(index).map(|&(_, service)| service)
 }
 
 /// Translate a neutral service event code back into a Linux signal number.
+///
+/// Signal `0` maps to `0`; codes outside `1..=64` or absent from the table
+/// return `None`.
 pub(super) fn linux_signal(service: u64) -> Option<u64> {
-    use abi_linux::signal as abi;
-    let linux = match service {
-        service_signals::HANGUP => abi::SIGHUP as u64,
-        service_signals::INTERRUPT => abi::SIGINT as u64,
-        service_signals::QUIT => abi::SIGQUIT as u64,
-        service_signals::ILLEGAL => abi::SIGILL as u64,
-        service_signals::TRAP => abi::SIGTRAP as u64,
-        service_signals::ABORT => abi::SIGABRT as u64,
-        service_signals::BUS_ERROR => abi::SIGBUS as u64,
-        service_signals::FPU_ERROR => abi::SIGFPE as u64,
-        service_signals::KILL => abi::SIGKILL as u64,
-        service_signals::USER1 => abi::SIGUSR1 as u64,
-        service_signals::SEGV => abi::SIGSEGV as u64,
-        service_signals::USER2 => abi::SIGUSR2 as u64,
-        service_signals::PIPE => abi::SIGPIPE as u64,
-        service_signals::ALARM => abi::SIGALRM as u64,
-        service_signals::TERMINATE => abi::SIGTERM as u64,
-        service_signals::CHILD => abi::SIGCHLD as u64,
-        service_signals::CONTINUE => abi::SIGCONT as u64,
-        service_signals::STOP => abi::SIGSTOP as u64,
-        service_signals::TSTP => abi::SIGTSTP as u64,
-        service_signals::TTIN => abi::SIGTTIN as u64,
-        service_signals::TTOU => abi::SIGTTOU as u64,
-        service_signals::URGENT => abi::SIGURG as u64,
-        service_signals::CPU_LIMIT => abi::SIGXCPU as u64,
-        service_signals::FILE_LIMIT => abi::SIGXFSZ as u64,
-        service_signals::WINDOW_CHANGE => abi::SIGWINCH as u64,
-        service_signals::SYSCALL_TRAP => abi::SIGSYS as u64,
-        service_signals::REALTIME_MIN => abi::SIGRTMIN as u64,
-        service_signals::REALTIME_MAX => abi::SIGRTMAX as u64,
-        0 => 0,
-        x if x <= service_signals::REALTIME_MAX => x,
-        _ => return None,
-    };
-    Some(linux)
+    if service == 0 {
+        return Some(0);
+    }
+    if !(1..=service_signals::REALTIME_MAX).contains(&service) {
+        return None;
+    }
+    SERVICE_SIGNAL_TABLE
+        .iter()
+        .find(|&&(_, mapped)| mapped == service)
+        .map(|&(linux, _)| linux)
 }
 
 /// Translate a neutral signal origin into the Linux `si_code` wire value.
@@ -225,13 +186,38 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn write_user_bytes(ptr: u64, bytes: &[u8]) -> i64 {
+    let Some(mut buffer) = user_slice_mut(ptr, bytes.len()) else {
+        return Errno::EFAULT.as_i64();
+    };
+    buffer.copy_from_slice(bytes);
+    match buffer.commit() {
+        Ok(()) => 0,
+        Err(error) => Errno::from(error).as_i64(),
+    }
+}
+
+fn write_user_u64_value(ptr: u64, value: u64) -> i64 {
+    write_user_bytes(ptr, &value.to_le_bytes())
+}
+
+fn linux_sigaction_bytes(action: LinuxSigAction) -> [u8; SIGACTION_SIZE] {
+    let mut bytes = [0u8; SIGACTION_SIZE];
+    put_u64(&mut bytes, 0, action.handler);
+    put_u64(&mut bytes, 8, action.flags);
+    put_u64(&mut bytes, 16, action.restorer);
+    put_u64(&mut bytes, 24, action.mask);
+    bytes
+}
+
 /// Serialize one neutral signal-wait payload as a 128-byte Linux `siginfo_t`.
 ///
 /// Layout: `si_signo` at 0, `si_errno` at 4, `si_code` at 8 and the `_kill`/
 /// `_rt` union at 16 (`si_pid`, `si_uid`, `si_value`).
 pub(super) fn signal_wait_siginfo(info: SignalWaitInfo) -> [u8; SIGINFO_SIZE] {
     let mut bytes = [0u8; SIGINFO_SIZE];
-    put_i32(&mut bytes, 0, i32::try_from(info.signal).unwrap_or(0));
+    let linux = linux_signal(info.signal).unwrap_or(0);
+    put_i32(&mut bytes, 0, i32::try_from(linux).unwrap_or(0));
     put_i32(&mut bytes, 4, 0);
     put_i32(&mut bytes, 8, linux_si_code(info.origin));
     put_u32(&mut bytes, 16, info.pid);
@@ -249,11 +235,11 @@ pub(super) fn signal_wait_writer(root: Frame, info_ptr: u64, info: Option<Signal
         Some(info) => signal_wait_siginfo(info),
         None => [0u8; SIGINFO_SIZE],
     };
-    let Some(buffer) = user_slice_mut_for(root, info_ptr, SIGINFO_SIZE) else {
+    let Some(mut buffer) = user_slice_mut_for(root, info_ptr, SIGINFO_SIZE) else {
         return false;
     };
     buffer.copy_from_slice(&bytes);
-    true
+    buffer.commit().is_ok()
 }
 
 /// Encoded size of one Linux `struct signalfd_siginfo`.
@@ -271,11 +257,8 @@ pub(super) fn signalfd_event_encode(
         return false;
     }
     buffer[..size].fill(0);
-    put_u32(
-        buffer,
-        0,
-        event.signal.min(service_signals::REALTIME_MAX) as u32,
-    );
+    let linux = linux_signal(event.signal).unwrap_or(0);
+    put_u32(buffer, 0, u32::try_from(linux).unwrap_or(0));
     put_i32(buffer, 4, 0);
     put_i32(buffer, 8, linux_si_code(event.origin));
     put_u32(buffer, 12, event.pid);
@@ -300,6 +283,7 @@ fn read_queued_signal(signal: u64, info_ptr: u64) -> Result<(u64, i32, u64), Err
         _ => return Err(Errno::EINVAL),
     };
     let bytes = user_slice(info_ptr, SIGINFO_SIZE).ok_or(Errno::EFAULT)?;
+    let bytes = bytes.as_slice();
     if read_le_i32(bytes, 0) != linux as i32 {
         return Err(Errno::EINVAL);
     }
@@ -476,7 +460,7 @@ pub(super) fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64)
     {
         return Errno::EINVAL.as_i64();
     }
-    if oldact != 0 && user_slice_mut(oldact, SIGACTION_SIZE).is_none() {
+    if oldact != 0 && !validate_user_write(oldact, SIGACTION_SIZE) {
         return Errno::EFAULT.as_i64();
     }
     let previous = crate::kernel_services::process::signal_action(service_sig);
@@ -492,7 +476,7 @@ pub(super) fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64)
             restorer: previous.restorer,
             mask: previous.mask,
         };
-        return write_user(oldact, raw);
+        return write_user_bytes(oldact, &linux_sigaction_bytes(raw));
     }
     0
 }
@@ -528,14 +512,14 @@ pub(super) fn sys_rt_sigprocmask(how: u64, set_ptr: u64, oldset: u64, sigsetsize
         }
     }
     if oldset != 0 {
-        return write_user_u64(oldset, old);
+        return write_user_u64_value(oldset, old);
     }
     0
 }
 
 /// `rt_sigpending(set)`: report the pending-and-unblocked signal mask.
 pub(super) fn sys_rt_sigpending(ptr: u64) -> i64 {
-    write_user_u64(ptr, crate::kernel_services::process::current_sig_pending())
+    write_user_u64_value(ptr, crate::kernel_services::process::current_sig_pending())
 }
 
 /// `sizeof(stack_t)` on x86_64 (`sp`, `flags`, padding, `size`).
@@ -568,7 +552,7 @@ pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
         Ok(stack) => stack,
         Err(error) => return error.as_errno().as_i64(),
     };
-    if old_ss_ptr != 0 && user_slice_mut(old_ss_ptr, STACK_T_SIZE).is_none() {
+    if old_ss_ptr != 0 && !validate_user_write(old_ss_ptr, STACK_T_SIZE) {
         return Errno::EFAULT.as_i64();
     }
     let new_stack = if ss_ptr == 0 {
@@ -577,6 +561,7 @@ pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
         let Some(bytes) = user_slice(ss_ptr, STACK_T_SIZE) else {
             return Errno::EFAULT.as_i64();
         };
+        let bytes = bytes.as_slice();
         let sp = read_le_u64(bytes, 0);
         let flags = read_le_i32(bytes, 8) as u32;
         let size = read_le_u64(bytes, 16);
@@ -596,11 +581,10 @@ pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> i64 {
         }
     };
     if old_ss_ptr != 0 {
-        let encoded = encode_stack_t(&previous);
-        let Some(buffer) = user_slice_mut(old_ss_ptr, STACK_T_SIZE) else {
-            return Errno::EFAULT.as_i64();
-        };
-        buffer.copy_from_slice(&encoded);
+        let result = write_user_bytes(old_ss_ptr, &encode_stack_t(&previous));
+        if result != 0 {
+            return result;
+        }
     }
     if let Some(stack) = new_stack
         && let Err(error) = crate::kernel_services::process::set_current_altstack(stack)
@@ -632,7 +616,7 @@ pub(super) fn sys_rt_sigtimedwait(
         Ok(mask) => mask,
         Err(errno) => return errno.as_i64(),
     };
-    if info_ptr != 0 && user_slice_mut(info_ptr, SIGINFO_SIZE).is_none() {
+    if info_ptr != 0 && !validate_user_write(info_ptr, SIGINFO_SIZE) {
         return Errno::EFAULT.as_i64();
     }
     let deadline_ns = if timeout_ptr == 0 {
@@ -653,11 +637,10 @@ pub(super) fn sys_rt_sigtimedwait(
             let queued = crate::kernel_services::fd::take_queued_siginfo(slot, signal);
             if info_ptr != 0 {
                 let info = crate::kernel_services::process::signal_wait_info(signal, queued);
-                let bytes = signal_wait_siginfo(info);
-                let Some(buffer) = user_slice_mut(info_ptr, SIGINFO_SIZE) else {
-                    return Errno::EFAULT.as_i64();
-                };
-                buffer.copy_from_slice(&bytes);
+                let result = write_user_bytes(info_ptr, &signal_wait_siginfo(info));
+                if result != 0 {
+                    return result;
+                }
             }
             linux_signal(signal).unwrap_or(0) as i64
         }
@@ -763,6 +746,61 @@ pub(super) fn sys_tgkill(tgid: u64, tid: u64, signal: u64) -> i64 {
             0
         }
         Err(error) => error.as_errno().as_i64(),
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod translation_tests {
+    use super::*;
+
+    #[test]
+    fn signal_table_is_exhaustive_and_roundtrips_every_linux_signal() {
+        assert_eq!(SERVICE_SIGNAL_TABLE.len(), 64);
+        for index in 0..64u64 {
+            let linux = index + 1;
+            let (table_linux, service) = SERVICE_SIGNAL_TABLE[index as usize];
+            assert_eq!(table_linux, linux);
+            assert_eq!(service_signal(linux), Some(service));
+            assert_eq!(linux_signal(service), Some(linux));
+        }
+        let named = [
+            (abi::SIGSTKFLT as u64, service_signals::STACK_FAULT), (abi::SIGVTALRM as u64, service_signals::VIRTUAL_ALARM),
+            (abi::SIGPROF as u64, service_signals::PROFILING), (abi::SIGIO as u64, service_signals::ASYNC_IO),
+            (abi::SIGPWR as u64, service_signals::POWER), (abi::SIGSYS as u64, service_signals::SYSCALL_TRAP),
+            (abi::SIGRTMIN as u64, service_signals::REALTIME_MIN), (abi::SIGRTMAX as u64, service_signals::REALTIME_MAX),
+            (32, service_signals::REALTIME_RESERVED_LOW), (33, service_signals::REALTIME_RESERVED_HIGH),
+        ];
+        for (linux, service) in named { assert_eq!(service_signal(linux), Some(service)); }
+        assert_eq!(service_signal(0), Some(0));
+        assert_eq!(linux_signal(0), Some(0));
+        for invalid in [65u64, u64::MAX] {
+            assert_eq!(service_signal(invalid), None);
+            assert_eq!(linux_signal(invalid), None);
+        }
+    }
+
+    #[test]
+    fn signal_wait_and_signalfd_records_encode_linux_signal_numbers() {
+        use crate::kernel_services::fd::SignalfdEvent;
+        use crate::kernel_services::signals::SignalOrigin;
+        let origin = SignalOrigin::Timer;
+        for index in 0..64u64 {
+            let (linux, service) = SERVICE_SIGNAL_TABLE[index as usize];
+            let info = SignalWaitInfo { signal: service, origin, pid: 7, uid: 1000, value: 9 };
+            let siginfo = signal_wait_siginfo(info);
+            assert_eq!(i32::from_le_bytes(siginfo[0..4].try_into().unwrap()) as u64, linux);
+            let event = SignalfdEvent { signal: service, origin, pid: 7, uid: 1000, value: 9 };
+            let mut buffer = [0u8; 128];
+            assert!(signalfd_event_encode(&event, &mut buffer));
+            assert_eq!(u32::from_le_bytes(buffer[0..4].try_into().unwrap()) as u64, linux);
+        }
+        let event = SignalfdEvent { signal: 65, origin, pid: 0, uid: 0, value: 0 };
+        let mut buffer = [0u8; 128];
+        assert!(signalfd_event_encode(&event, &mut buffer));
+        assert_eq!(u32::from_le_bytes(buffer[0..4].try_into().unwrap()), 0);
+        let info = SignalWaitInfo { signal: 65, origin, pid: 0, uid: 0, value: 0 };
+        assert_eq!(i32::from_le_bytes(signal_wait_siginfo(info)[0..4].try_into().unwrap()), 0);
     }
 }
 

@@ -11,7 +11,7 @@ use super::*;
 use crate::kernel_services::drivers::virtio_input::VirtioInputDevIds;
 use crate::kernel_services::fs::char::CharDevice;
 use crate::kernel_services::input::{
-    AbsInfo, InputDeviceOps, InputInfo, KEY_BITS_BYTES, TimestampClock,
+    AxisInfo, CapabilityBitmap, InputDeviceInfo, InputDeviceOps, TimestampClock,
 };
 
 const PAGE_ADDR: usize = 0x005B_0000;
@@ -85,11 +85,11 @@ struct TestInput {
 }
 
 struct TestState {
-    info: InputInfo,
-    key: [u8; KEY_BITS_BYTES],
-    led: [u8; 8],
-    snd: [u8; 8],
-    sw: [u8; 8],
+    info: InputDeviceInfo,
+    key: CapabilityBitmap,
+    led: CapabilityBitmap,
+    snd: CapabilityBitmap,
+    sw: CapabilityBitmap,
     delay: u32,
     period: u32,
     clock: TimestampClock,
@@ -102,11 +102,11 @@ impl TestInput {
     fn disabled() -> Self {
         Self {
             state: kernel_core::sync::SpinLock::new(TestState {
-                info: InputInfo::new(),
-                key: [0; KEY_BITS_BYTES],
-                led: [0; 8],
-                snd: [0; 8],
-                sw: [0; 8],
+                info: InputDeviceInfo::new(),
+                key: CapabilityBitmap::new(),
+                led: CapabilityBitmap::new(),
+                snd: CapabilityBitmap::new(),
+                sw: CapabilityBitmap::new(),
                 delay: 250,
                 period: 33,
                 clock: TimestampClock::Monotonic,
@@ -118,7 +118,7 @@ impl TestInput {
     }
 
     fn rich() -> Self {
-        let mut info = InputInfo::new();
+        let mut info = InputDeviceInfo::new();
         info.set_name(b"Test Kbd");
         info.set_phys(b"virtio-input/0");
         info.set_uniq(b"SER123");
@@ -128,23 +128,19 @@ impl TestInput {
             product: 0x0001,
             version: 0x0002,
         };
-        info.prop_bits[0] = 0x01;
-        info.prop_bits_len = 8;
-        info.key_bits[3] = 0x40;
-        info.key_bits_len = 96;
-        info.rel_bits[0] = 0x07;
-        info.rel_bits_len = 8;
-        info.abs_bits[0] = 0x03;
-        info.abs_bits_len = 8;
-        info.msc_bits[0] = 0x01;
-        info.msc_bits_len = 8;
-        info.sw_bits[0] = 0x01;
-        info.sw_bits_len = 8;
-        info.led_bits[0] = 0x03;
-        info.led_bits_len = 8;
-        info.snd_bits[0] = 0x01;
-        info.snd_bits_len = 8;
-        info.abs_info[0] = AbsInfo {
+        info.prop_bits.set(0);
+        info.key_bits.set(30);
+        info.rel_bits.set(0);
+        info.rel_bits.set(1);
+        info.rel_bits.set(2);
+        info.abs_bits.set(0);
+        info.abs_bits.set(1);
+        info.msc_bits.set(0);
+        info.sw_bits.set(0);
+        info.led_bits.set(0);
+        info.led_bits.set(1);
+        info.snd_bits.set(0);
+        info.abs_info[0] = AxisInfo {
             value: 100,
             minimum: 0,
             maximum: 1000,
@@ -152,7 +148,7 @@ impl TestInput {
             flat: 2,
             resolution: 3,
         };
-        info.abs_info[1] = AbsInfo {
+        info.abs_info[1] = AxisInfo {
             value: 250,
             minimum: 0,
             maximum: 500,
@@ -163,10 +159,10 @@ impl TestInput {
         info.rebuild_ev_bits();
         let mut state = TestState {
             info,
-            key: [0; KEY_BITS_BYTES],
-            led: [0; 8],
-            snd: [0; 8],
-            sw: [0; 8],
+            key: CapabilityBitmap::new(),
+            led: CapabilityBitmap::new(),
+            snd: CapabilityBitmap::new(),
+            sw: CapabilityBitmap::new(),
             delay: 250,
             period: 33,
             clock: TimestampClock::Monotonic,
@@ -174,9 +170,10 @@ impl TestInput {
             mt: [[0; 16]; MT_SLOTS],
             ff: [const { None }; 4],
         };
-        state.key[3] = 0x40;
-        state.led[0] = 0x01;
-        state.sw[0] = 0x03;
+        state.key.set(30);
+        state.led.set(0);
+        state.sw.set(0);
+        state.sw.set(1);
         Self {
             state: kernel_core::sync::SpinLock::new(state),
         }
@@ -184,7 +181,7 @@ impl TestInput {
 }
 
 impl InputDeviceOps for TestInput {
-    fn info(&self) -> KernelResult<InputInfo> {
+    fn info(&self) -> KernelResult<InputDeviceInfo> {
         Ok(self.state.lock().info.clone())
     }
     fn clock(&self) -> TimestampClock {
@@ -194,36 +191,41 @@ impl InputDeviceOps for TestInput {
         self.state.lock().clock = clock;
         Ok(())
     }
-    fn key_state(&self) -> KernelResult<[u8; KEY_BITS_BYTES]> {
-        Ok(self.state.lock().key)
+    fn key_state(&self) -> KernelResult<CapabilityBitmap> {
+        Ok(self.state.lock().key.clone())
     }
-    fn led_state(&self) -> KernelResult<[u8; 8]> {
-        Ok(self.state.lock().led)
+    fn led_state(&self) -> KernelResult<CapabilityBitmap> {
+        Ok(self.state.lock().led.clone())
     }
-    fn snd_state(&self) -> KernelResult<[u8; 8]> {
-        Ok(self.state.lock().snd)
+    fn snd_state(&self) -> KernelResult<CapabilityBitmap> {
+        Ok(self.state.lock().snd.clone())
     }
-    fn sw_state(&self) -> KernelResult<[u8; 8]> {
-        Ok(self.state.lock().sw)
+    fn sw_state(&self) -> KernelResult<CapabilityBitmap> {
+        Ok(self.state.lock().sw.clone())
     }
-    fn abs_info(&self, axis: usize) -> KernelResult<AbsInfo> {
+    fn abs_info(&self, axis: usize) -> KernelResult<AxisInfo> {
         let state = self.state.lock();
-        if axis < crate::kernel_services::input::ABS_CNT && state.info.supports_abs(axis) {
-            Ok(state.info.abs_info[axis])
+        if axis < ABS_CNT && state.info.supports_abs(axis) {
+            state
+                .info
+                .abs_info
+                .get(axis)
+                .copied()
+                .ok_or(KernelError::InvalidArgument)
         } else {
             Err(KernelError::InvalidArgument)
         }
     }
-    fn set_abs_info(&self, axis: usize, info: AbsInfo) -> KernelResult<()> {
+    fn set_abs_info(&self, axis: usize, info: AxisInfo) -> KernelResult<()> {
         let mut state = self.state.lock();
-        if axis >= crate::kernel_services::input::ABS_CNT || !state.info.supports_abs(axis) {
+        if axis >= ABS_CNT || !state.info.supports_abs(axis) {
             return Err(KernelError::InvalidArgument);
         }
-        let current = state.info.abs_info[axis].value;
-        state.info.abs_info[axis] = AbsInfo {
-            value: current,
-            ..info
+        let Some(current) = state.info.abs_info.get_mut(axis) else {
+            return Err(KernelError::InvalidArgument);
         };
+        let value = current.value;
+        *current = AxisInfo { value, ..info };
         Ok(())
     }
     fn repeat(&self) -> KernelResult<(u32, u32)> {
@@ -240,17 +242,17 @@ impl InputDeviceOps for TestInput {
         Ok(())
     }
     fn multitouch_value(&self, code: u16, slot: usize) -> KernelResult<i32> {
-        if !(0x2f..=0x3d).contains(&code) {
+        if !(MT_FIRST..=MT_LAST).contains(&code) {
             return Err(KernelError::InvalidArgument);
         }
         if slot >= MT_SLOTS {
             return Ok(0);
         }
         let state = self.state.lock();
-        if code == 0x2f {
+        if code == MT_FIRST {
             return Ok(slot as i32);
         }
-        Ok(state.mt[slot][usize::from(code - 0x2f)])
+        Ok(state.mt[slot][usize::from(code - MT_FIRST)])
     }
     fn grab(&self) -> KernelResult<()> {
         let mut state = self.state.lock();
@@ -339,6 +341,14 @@ fn evdev_ioctl_numbers_match_x86_64_headers() {
     assert_eq!(EVIOCSFF, 0x4030_4580);
     assert_eq!(EV_VERSION, 0x0001_0001);
     assert_eq!(INPUT_EVENT_BYTES, 24);
+    assert_eq!(INPUT_ID_BYTES, 8);
+    assert_eq!(KEY_MAX, 0x2ff);
+    assert_eq!(ABS_CNT, 64);
+    assert_eq!(KEY_BITS_BYTES, 96);
+    assert_eq!(EVENT_BITS_BYTES, 8);
+    assert_eq!(NAME_MAX_BYTES, 128);
+    assert_eq!(PHYS_MAX_BYTES, 64);
+    assert_eq!(UNIQ_MAX_BYTES, 64);
 }
 
 #[test]
@@ -441,6 +451,47 @@ fn version_id_name_phys_uniq_and_props_roundtrip() {
         call(&device, ioc(1, 0x06, 256), page),
         Err(KernelError::InvalidArgument)
     );
+}
+
+#[test]
+fn neutral_bitmaps_pack_to_linux_limits_and_request_size() {
+    let page = scratch_page();
+    let device = TestInput::rich();
+    write_bytes(page, 0, &[0xff; 96]);
+    assert_eq!(call(&device, EVIOCGBIT_KEY, page), Ok(0));
+    let key = read_bytes(page, 0, KEY_BITS_BYTES);
+    assert_eq!(key[3] & 0x40, 0x40);
+    assert!(key[4..].iter().all(|byte| *byte == 0));
+
+    write_bytes(page, 0, &[0xff; 32]);
+    assert_eq!(call(&device, EVIOCGBIT_REL, page), Ok(0));
+    let rel = read_bytes(page, 0, 8);
+    assert_eq!(rel[0], 0x07);
+    assert!(rel[1..].iter().all(|byte| *byte == 0));
+
+    write_bytes(page, 0, &[0xff; 32]);
+    assert_eq!(call(&device, ioc(2, 0x22, 32), page), Ok(0));
+    assert_eq!(read_bytes(page, 0, 8), vec![0x07, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(read_bytes(page, 8, 24), vec![0xff; 24]);
+
+    {
+        let mut state = device.state.lock();
+        state.info.rel_bits.set(64);
+        state.info.key_bits.set(KEY_MAX);
+    }
+    write_bytes(page, 0, &[0xff; 128]);
+    assert_eq!(call(&device, ioc(2, 0x22, 128), page), Ok(0));
+    assert_eq!(read_bytes(page, 0, 8), vec![0x07, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(read_bytes(page, 8, 120), vec![0xff; 120]);
+    assert_eq!(call(&device, ioc(2, 0x21, 128), page), Ok(0));
+    assert_eq!(read_bytes(page, 0, KEY_BITS_BYTES).len(), KEY_BITS_BYTES);
+    let key = read_bytes(page, 0, KEY_BITS_BYTES);
+    assert_eq!(key[3] & 0x40, 0x40);
+    assert_eq!(
+        key[usize::from(KEY_MAX) / 8] & (1 << (KEY_MAX % 8)),
+        1 << (KEY_MAX % 8)
+    );
+    assert_eq!(read_bytes(page, KEY_BITS_BYTES, 32), vec![0xff; 32]);
 }
 
 #[test]
@@ -675,8 +726,7 @@ fn force_feedback_effects_upload_and_erase() {
     let device = TestInput::rich();
     {
         let mut state = device.state.lock();
-        state.info.ff_bits[10] = 0x01;
-        state.info.ff_bits_len = 16;
+        state.info.ff_bits.set(80);
         state.info.rebuild_ev_bits();
     }
     assert_eq!(call(&device, EVIOCGEFFECTS, page), Ok(0));
@@ -705,10 +755,9 @@ fn real_input_file_uses_hooks_codec_and_clock() {
     install_hooks();
     let page = scratch_page();
 
-    let mut info = InputInfo::new();
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"Kbd");
-    info.key_bits[3] = 0x40;
-    info.key_bits_len = KEY_BITS_BYTES;
+    info.key_bits.set(30);
     info.rebuild_ev_bits();
     crate::kernel_services::input::test_support::install_info(info).unwrap();
     let file = crate::kernel_services::input::test_support::open_file(0).unwrap();
